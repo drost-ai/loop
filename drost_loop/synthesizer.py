@@ -736,12 +736,14 @@ class SynthesizerEngine:
         sess = await self._get_or_open_tess_session(fs)
         unsub = sess.subscribe(fs.trace.on_event)
         try:
-            result = await sess.run_turn(
+            result = await _run_turn_with_transient_retry(
+                sess,
                 prompt,
                 limits={
                     "maxProviderCalls": self.settings.max_model_calls,
                     "timeoutMs": self.settings.max_minutes * 60_000,
                 },
+                trace=fs.trace,
             )
             if fs.accepted_spec is None:
                 # Submit-only finalization nudge inside same persistent session (up to 4 calls)
@@ -750,9 +752,11 @@ class SynthesizerEngine:
                     "`SubmitDefenseSpec` call. Using what you already tested in `work/`, call "
                     "`SubmitDefenseSpec` immediately and fix any reported validation or `sentry-match` issue."
                 )
-                result = await sess.run_turn(
+                result = await _run_turn_with_transient_retry(
+                    sess,
                     nudge,
                     limits={"maxProviderCalls": 4, "timeoutMs": 180_000},
+                    trace=fs.trace,
                 )
         finally:
             unsub()
@@ -779,6 +783,63 @@ class SynthesizerEngine:
             tool_calls=fs.trace.tool_calls,
         )
         return fs.accepted_spec, str(fs.session_id or ""), fs.trace.model_calls
+
+
+async def _run_turn_with_transient_retry(
+    sess: Any,
+    prompt: str,
+    *,
+    limits: dict[str, Any],
+    trace: SynthesisTrace,
+    max_attempts: int = 4,
+) -> dict[str, Any]:
+    """Retry transient upstream provider 5xx / connection errors inside the persistent session."""
+    delay = 3.0
+    active_prompt = prompt
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await sess.run_turn(active_prompt, limits=limits)
+        except Exception as err:  # noqa: BLE001
+            msg = str(err).lower()
+            retryable = any(
+                tok in msg
+                for tok in (
+                    "server error",
+                    "rate limit",
+                    "429",
+                    "500",
+                    "502",
+                    "503",
+                    "504",
+                    "timed out",
+                    "timeout",
+                    "connection",
+                    "overloaded",
+                )
+            )
+            if not retryable or attempt >= max_attempts:
+                raise
+            trace.add(
+                "provider_transient_retry",
+                attempt=attempt,
+                sleep_seconds=delay,
+                error=str(err)[:400],
+            )
+            log.warning(
+                "Transient provider error on attempt %d/%d (%s); sleeping %.1fs before continuing",
+                attempt,
+                max_attempts,
+                err,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            delay *= 2.0
+            active_prompt = (
+                "The previous upstream model request encountered a transient server error. "
+                "Continue your synthesis and verification workflow from where you left off in `work/` "
+                "and complete `SubmitDefenseSpec`."
+            )
+    raise RuntimeError("unreachable")
 
 
 def _build_initial_synthesis_prompt(proof: ExploitProof, settings: SynthesizerSettings) -> str:

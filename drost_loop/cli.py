@@ -176,7 +176,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         desired_mode=synth_settings.desired_mode,
         duration_seconds=synth_settings.duration_seconds,
         max_rounds=int(cfg.get("max_rounds", 3)),
-        max_concurrent_findings=int(cfg.get("max_concurrent_findings", 2)),
+        max_concurrent_findings=int(cfg.get("max_concurrent_findings", 1)),
         verify_live_before_patch=bool(cfg.get("verify_live_before_patch", True)),
         verify_tls=bool(cfg.get("verify_tls", True)),
         host_header_override=cfg.get("host_header_override"),

@@ -48,7 +48,7 @@ class ApplierConfig:
     desired_mode: str = "enforce"
     duration_seconds: int = 3600
     max_rounds: int = 3
-    max_concurrent_findings: int = 2
+    max_concurrent_findings: int = 1
     policy_sync_wait_seconds: float = 1.0
     incident_wait_seconds: float = 5.0
     verify_live_before_patch: bool = True
@@ -81,7 +81,30 @@ class LoopApplier:
 
         async def _guarded(proof: ExploitProof) -> VerificationReceipt:
             async with sem:
-                receipt = await self.process_finding(proof)
+                try:
+                    receipt = await self.process_finding(proof)
+                except Exception as err:  # noqa: BLE001
+                    log.exception("Finding %s failed synthesis/apply; isolating fault", proof.finding_id)
+                    receipt = VerificationReceipt(
+                        loop_run_id=f"lr_{uuid.uuid4().hex[:16]}",
+                        finding_id=proof.finding_id,
+                        proof_digest=proof.digest(),
+                        defense_id="",
+                        defense_revision=0,
+                        target_id=proof.target_id,
+                        adapter_kind="drost_sentry",
+                        patchability_class="unknown",
+                        final_state="aborted",
+                        detection_rule_id="",
+                        action_id="",
+                        incident_id="",
+                        benign_controls_tested=len(proof.benign_controls),
+                        benign_controls_passed=0,
+                        exploit_replays_blocked=0,
+                        impact_preview_id="",
+                        protected_violations=0,
+                        notes=f"aborted: {err}",
+                    )
                 if self.receipts_dir is not None:
                     self.receipts_dir.mkdir(parents=True, exist_ok=True)
                     import json
