@@ -138,15 +138,100 @@ _VIRTUAL_PATCH_SCHEMA: dict[str, Any] = {
 
 
 def _normalize_predicate_dict(raw: dict[str, Any]) -> dict[str, Any]:
-    """Normalize common field-condition aliases cleanly without mutating caller dicts."""
-    out = json.loads(json.dumps(raw))
+    """Normalize aliases and strip empty placeholder fields injected by strict tool decoders."""
+    src = json.loads(json.dumps(raw))
+    out: dict[str, Any] = {}
+
+    methods = [str(m).strip().upper() for m in (src.get("methods") or []) if str(m).strip()]
+    if methods:
+        out["methods"] = methods
+
+    route_raw = src.get("route")
+    if isinstance(route_raw, dict):
+        route_clean: dict[str, Any] = {}
+        if str(route_raw.get("route_id") or "").strip():
+            route_clean["route_id"] = str(route_raw["route_id"]).strip()
+        if str(route_raw.get("path_handle") or "").strip():
+            route_clean["path_handle"] = str(route_raw["path_handle"]).strip()
+        path_raw = route_raw.get("path")
+        if isinstance(path_raw, dict):
+            op = str(path_raw.get("op") or "").strip()
+            val = str(path_raw.get("value") or "").strip()
+            if op and val:
+                route_clean["path"] = {"op": op, "value": val}
+        if route_clean:
+            out["route"] = route_clean
+
     for section in ("query", "headers"):
-        items = out.get(section)
+        items = src.get(section)
         if isinstance(items, list):
+            cleaned_items: list[dict[str, Any]] = []
             for cond in items:
-                if isinstance(cond, dict) and "case_insensitive" in cond:
-                    val = cond.pop("case_insensitive")
-                    cond.setdefault("ascii_case_insensitive", bool(val))
+                if not isinstance(cond, dict):
+                    continue
+                name = str(cond.get("name") or "").strip()
+                op = str(cond.get("op") or "").strip()
+                if not name or not op:
+                    continue
+                if section == "headers":
+                    name = name.lower()
+                c_out: dict[str, Any] = {"name": name, "op": op}
+                val = str(cond.get("value") or "")
+                vh = str(cond.get("value_handle") or "").strip()
+                ci = bool(cond.get("ascii_case_insensitive") or cond.get("case_insensitive"))
+                if op != "present":
+                    if val != "":
+                        c_out["value"] = val
+                    if vh:
+                        c_out["value_handle"] = vh
+                if ci and op in {"contains", "regex"}:
+                    c_out["ascii_case_insensitive"] = True
+                cleaned_items.append(c_out)
+            if cleaned_items:
+                out[section] = cleaned_items
+
+    source_raw = src.get("source")
+    if isinstance(source_raw, dict):
+        cidrs = [
+            str(c).strip()
+            for c in (source_raw.get("cidrs") or [])
+            if str(c).strip() and str(c).strip() not in {"0.0.0.0/0", "::/0"}
+        ]
+        if cidrs:
+            out["source"] = {"cidrs": cidrs}
+
+    body_raw = src.get("body")
+    if isinstance(body_raw, dict):
+        pat = str(body_raw.get("pattern") or "")
+        lits_clean: list[dict[str, Any]] = []
+        for lit in body_raw.get("literals") or []:
+            if not isinstance(lit, dict):
+                continue
+            l_out: dict[str, Any] = {}
+            for k in ("text", "base64", "fragment_handle"):
+                if str(lit.get(k) or "") != "":
+                    l_out[k] = str(lit[k])
+            if lit.get("ascii_case_insensitive") and "text" in l_out:
+                l_out["ascii_case_insensitive"] = True
+            if l_out:
+                lits_clean.append(l_out)
+        max_bytes = int(body_raw.get("max_inspect_bytes") or 0)
+        if (pat != "" or lits_clean) and max_bytes > 0:
+            b_out: dict[str, Any] = {
+                "representation": str(body_raw.get("representation") or "payload_bytes.v1"),
+                "max_inspect_bytes": max_bytes,
+            }
+            if pat != "":
+                b_out["pattern"] = pat
+                if body_raw.get("pattern_case_insensitive"):
+                    b_out["pattern_case_insensitive"] = True
+            if lits_clean:
+                b_out["literals"] = lits_clean
+            indet = str(body_raw.get("on_indeterminate") or "").strip()
+            if indet in {"pass", "deny"}:
+                b_out["on_indeterminate"] = indet
+            out["body"] = b_out
+
     return out
 
 
