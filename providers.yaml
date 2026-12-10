@@ -1,0 +1,46 @@
+# Drost Loop Synthesizer provider registry for Tess Core.
+# Supports OpenAI, Anthropic, Google Gemini, and OpenAI Codex credentials via
+# standard environment variables or an optional `provider_auth_path`.
+# Secrets are never stored in this file or baked into container images.
+schema_version: 1
+
+providerProfiles:
+  openai:
+    kind: openai
+    apiMode: responses
+    defaultModel: gpt-5.4
+    reasoningEffort: high
+    requestStartTimeoutMs: 300000
+    streamIdleTimeoutMs: 300000
+    auth:
+      kind: openai_api_key
+      envVar: OPENAI_API_KEY
+
+  anthropic:
+    kind: anthropic
+    defaultModel: claude-opus-4-6
+    requestStartTimeoutMs: 300000
+    streamIdleTimeoutMs: 300000
+    auth:
+      kind: anthropic_api_key
+      envVar: ANTHROPIC_API_KEY
+
+  google:
+    kind: google
+    defaultModel: gemini-3.1-pro-preview
+    reasoningEffort: high
+    requestStartTimeoutMs: 300000
+    streamIdleTimeoutMs: 300000
+    auth:
+      kind: google_api_key
+      envVar: GEMINI_API_KEY
+
+  codex:
+    kind: openai
+    apiMode: codex
+    defaultModel: gpt-5.4
+    reasoningEffort: xhigh
+    requestStartTimeoutMs: 300000
+    streamIdleTimeoutMs: 300000
+    auth:
+      kind: openai_api_key_or_codex

@@ -1,0 +1,36 @@
+# Python build & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+.venv/
+venv/
+
+# Test & tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local runtime state, secrets, and agent workspaces
+.tess/
+.claude/
+.agentic-memory/
+secrets/
+state/
+cases/
+receipts/
+*.key
+*.pem
+*.token
+*.secret
+*loop-config.json
+!examples/*.example.json
+
+# OS files
+.DS_Store

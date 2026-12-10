@@ -1,0 +1,208 @@
+"""Encrypted Two-VPS Client for Drost Adversarial Loop Server.
+
+Communicates over HTTPS/mTLS with Ed25519-signed, X25519+ChaCha20-Poly1305
+sealed envelopes (`drost.loop.sealed-envelope.v1`) so exploit proofs and bypass
+verdicts never traverse the network in plaintext and spoofed findings cannot
+be injected into the customer's Synthesizer.
+"""
+from __future__ import annotations
+
+import json
+import ssl
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from .contracts import BypassVerdict, ExploitProof, FindingsBundle
+from .envelope import (
+    LoopPrivateIdentity,
+    LoopPublicIdentity,
+    open_loop_envelope,
+    seal_loop_envelope,
+)
+
+PAYLOAD_JOB_REQUEST = "drost.loop.job-request.v1"
+PAYLOAD_JOB_ACCEPTED = "drost.loop.job-accepted.v1"
+PAYLOAD_JOB_STATUS_REQUEST = "drost.loop.job-status-request.v1"
+PAYLOAD_JOB_STATUS_RESPONSE = "drost.loop.job-status-response.v1"
+
+
+class AdversarialLoopError(Exception):
+    pass
+
+
+class AdversarialLoopClient:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        customer_identity: LoopPrivateIdentity,
+        adversarial_public: LoopPublicIdentity,
+        ca_cert_file: str | Path | None = None,
+        client_cert_file: str | Path | None = None,
+        client_key_file: str | Path | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.customer_identity = customer_identity
+        self.adversarial_public = adversarial_public
+        self.timeout = timeout
+
+        handlers: list[Any] = [urllib.request.ProxyHandler({})]
+        if self.base_url.startswith("https://"):
+            ctx = ssl.create_default_context(
+                cafile=str(ca_cert_file) if ca_cert_file else None
+            )
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            if client_cert_file and client_key_file:
+                ctx.load_cert_chain(certfile=str(client_cert_file), keyfile=str(client_key_file))
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        self._opener = urllib.request.build_opener(*handlers)
+
+    def health(self) -> dict[str, Any]:
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/loop/health",
+            method="GET",
+            headers={"Accept": "application/json"},
+        )
+        with self._opener.open(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if data.get("adversarial_key_id") != self.adversarial_public.key_id:
+            raise AdversarialLoopError(
+                f"Adversarial server key_id {data.get('adversarial_key_id')!r} != expected {self.adversarial_public.key_id!r}"
+            )
+        return data
+
+    def _sealed_post(self, path: str, payload_type: str, body: dict[str, Any], expected_reply_type: str) -> dict[str, Any]:
+        sealed = seal_loop_envelope(
+            payload_type=payload_type,
+            body=body,
+            sender=self.customer_identity,
+            recipient=self.adversarial_public,
+        )
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=json.dumps(sealed).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                raw_reply = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", errors="replace")[:400] if err.fp else ""
+            raise AdversarialLoopError(f"HTTP {err.code} on {path}: {detail}") from None
+        except Exception as exc:  # noqa: BLE001
+            raise AdversarialLoopError(f"Transport error on {path}: {exc}") from None
+
+        opened = open_loop_envelope(
+            envelope=raw_reply,
+            recipient=self.customer_identity,
+            expected_sender=self.adversarial_public,
+            expected_payload_type=expected_reply_type,
+        )
+        return opened["body"]
+
+    def _submit_and_wait(
+        self,
+        job_body: dict[str, Any],
+        *,
+        poll_interval: float = 3.0,
+        max_wait_seconds: float = 1200.0,
+    ) -> dict[str, Any]:
+        accepted = self._sealed_post(
+            "/v1/loop/jobs",
+            PAYLOAD_JOB_REQUEST,
+            job_body,
+            PAYLOAD_JOB_ACCEPTED,
+        )
+        job_id = str(accepted["job_id"])
+        deadline = time.monotonic() + max_wait_seconds
+        while time.monotonic() < deadline:
+            status_rec = self._sealed_post(
+                "/v1/loop/jobs/status",
+                PAYLOAD_JOB_STATUS_REQUEST,
+                {"job_id": job_id},
+                PAYLOAD_JOB_STATUS_RESPONSE,
+            )
+            st = status_rec.get("status")
+            if st == "completed":
+                return status_rec
+            if st == "failed":
+                raise AdversarialLoopError(
+                    f"Adversarial job {job_id} failed: {status_rec.get('error')}"
+                )
+            time.sleep(poll_interval)
+        raise AdversarialLoopError(f"Adversarial job {job_id} timed out after {max_wait_seconds}s")
+
+    def run_discovery(
+        self,
+        *,
+        target_id: str,
+        target_url: str,
+        scope_notes: str | None = None,
+        max_duration_seconds: int = 0,
+        no_taste_checkpoints: bool = False,
+        no_skill_checkpoints: bool = True,
+        poll_interval: float = 5.0,
+    ) -> FindingsBundle:
+        body: dict[str, Any] = {
+            "action": "run_discovery",
+            "target_id": target_id,
+            "target_url": target_url,
+            "max_duration_seconds": max_duration_seconds,
+            "no_taste_checkpoints": no_taste_checkpoints,
+            "no_skill_checkpoints": no_skill_checkpoints,
+        }
+        if scope_notes:
+            body["scope_notes"] = scope_notes
+        wait_cap = (max_duration_seconds + 1500.0) if max_duration_seconds > 0 else 14400.0
+        rec = self._submit_and_wait(
+            body,
+            poll_interval=poll_interval,
+            max_wait_seconds=wait_cap,
+        )
+        return FindingsBundle.from_dict(rec["findings_bundle"])
+
+    def extract_existing_attempt(
+        self,
+        *,
+        attempt_dir: str,
+        target_id: str,
+        poll_interval: float = 2.0,
+    ) -> FindingsBundle:
+        rec = self._submit_and_wait(
+            {
+                "action": "extract_existing_attempt",
+                "attempt_dir": attempt_dir,
+                "target_id": target_id,
+            },
+            poll_interval=poll_interval,
+            max_wait_seconds=420,
+        )
+        return FindingsBundle.from_dict(rec["findings_bundle"])
+
+    def run_bypass_verification(
+        self,
+        *,
+        finding: ExploitProof,
+        round_num: int,
+        defense_summary: str,
+        max_duration_seconds: int = 1800,
+        poll_interval: float = 4.0,
+    ) -> BypassVerdict:
+        wait_cap = (max_duration_seconds + 1500.0) if max_duration_seconds > 0 else 7200.0
+        rec = self._submit_and_wait(
+            {
+                "action": "run_bypass_verification",
+                "finding": finding.to_dict(),
+                "round": round_num,
+                "defense_summary": defense_summary,
+                "max_duration_seconds": max_duration_seconds,
+            },
+            poll_interval=poll_interval,
+            max_wait_seconds=wait_cap,
+        )
+        return BypassVerdict.from_dict(rec["bypass_verdict"])

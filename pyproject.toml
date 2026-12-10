@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drost-loop"
+version = "0.2.0"
+description = "Drost Loop: adversarially-synthesized detections and verified runtime shields for Drost Sentry."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [
+  { name = "Trinity Cloud Inc. dba Drost" },
+]
+requires-python = ">=3.12"
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Security",
+]
+dependencies = [
+  "cryptography>=42.0",
+  "tess-core @ git+https://github.com/drost-ai/tess-core.git",
+]
+
+[project.urls]
+Homepage = "https://drost.ai"
+Repository = "https://github.com/drost-ai/loop"
+Issues = "https://github.com/drost-ai/loop/issues"
+
+[project.scripts]
+drost-loop = "drost_loop.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+license-files = ["LICENSE", "NOTICE", "LICENSING.md"]
+
+[tool.setuptools.packages.find]
+include = ["drost_loop*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,269 @@
+"""CLI entrypoints for Drost Loop (Workbench, Keygen, Synthesizer & Applier)."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import signal
+import sys
+from pathlib import Path
+
+from .adversarial_client import AdversarialLoopClient
+from .applier import ApplierConfig, LoopApplier
+from .contracts import FORMAT_FINDINGS_BUNDLE, ExploitProof, FindingsBundle
+from .envelope import (
+    LoopPrivateIdentity,
+    LoopPublicIdentity,
+    generate_loop_identity,
+    open_loop_envelope,
+)
+from .sentry_client import SentryClient, read_token
+from .synthesizer import SynthesizerEngine, SynthesizerSettings
+from .workbench import serve as serve_workbench
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    parser = argparse.ArgumentParser(prog="drost-loop")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    wb = sub.add_parser("workbench", help="Run the networkless workbench Unix-socket server")
+    wb.add_argument("--socket", default="/run/workbench/workbench.sock")
+    wb.add_argument("--cases-dir", default="/cases")
+
+    kg = sub.add_parser("keygen", help="Generate Ed25519+X25519 identity pair")
+    kg.add_argument("--role", choices=["adversarial", "customer"], required=True)
+    kg.add_argument("--out-dir", required=True)
+    kg.add_argument("--key-id", default=None)
+
+    run_p = sub.add_parser(
+        "run",
+        help="Run full closed-loop synthesis, Sentry shield enforcement, and adversarial bypass verification",
+    )
+    run_p.add_argument("--config", required=True, help="Path to JSON loop configuration file")
+    run_p.add_argument(
+        "--discovery-seconds",
+        type=int,
+        default=None,
+        help="Override discovery_max_duration_seconds from config",
+    )
+    run_p.add_argument(
+        "--bypass-seconds",
+        type=int,
+        default=None,
+        help="Override bypass_max_duration_seconds from config",
+    )
+    src = run_p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--discover", action="store_true", help="Trigger live Drost Adversarial discovery run first")
+    src.add_argument("--remote-attempt-dir", help="Extract machine-readable findings from an existing attempt on Adversarial VPS")
+    src.add_argument("--sealed-envelope", help="Path to a sealed findings-bundle envelope file")
+    src.add_argument("--findings-json", help="Path to a local findings-bundle.json or findings.jsonl file")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "workbench":
+        return asyncio.run(_cmd_workbench(args))
+    if args.cmd == "keygen":
+        return _cmd_keygen(args)
+    if args.cmd == "run":
+        return asyncio.run(_cmd_run(args))
+    return 1
+
+
+async def _cmd_workbench(args: argparse.Namespace) -> int:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except NotImplementedError:
+            pass
+    await serve_workbench(args.socket, args.cases_dir, stop=stop)
+    return 0
+
+
+def _cmd_keygen(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    priv, pub = generate_loop_identity(args.role, key_id=args.key_id)
+    priv_path = out_dir / f"{args.role}.private.json"
+    pub_path = out_dir / f"{args.role}.public.json"
+    priv_path.write_text(json.dumps(priv.to_dict(), indent=2) + "\n", encoding="utf-8")
+    os.chmod(priv_path, 0o600)
+    pub_path.write_text(json.dumps(pub.to_dict(), indent=2) + "\n", encoding="utf-8")
+    print(f"Generated {args.role} Loop identity ({pub.key_id}):")
+    print(f"  private (0600): {priv_path}")
+    print(f"  public:         {pub_path}")
+    return 0
+
+
+async def _cmd_run(args: argparse.Namespace) -> int:
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+
+    sentry = SentryClient(
+        cfg["sentry_url"],
+        read_token(cfg["sentry_token_file"]),
+        timeout=float(cfg.get("sentry_timeout_seconds", 30.0)),
+    )
+
+    adv_client: AdversarialLoopClient | None = None
+    cust_priv: LoopPrivateIdentity | None = None
+    adv_pub: LoopPublicIdentity | None = None
+    if cfg.get("customer_private_identity_file") and cfg.get("adversarial_public_identity_file"):
+        cust_priv = LoopPrivateIdentity.from_dict(
+            json.loads(Path(cfg["customer_private_identity_file"]).read_text(encoding="utf-8"))
+        )
+        adv_pub = LoopPublicIdentity.from_dict(
+            json.loads(Path(cfg["adversarial_public_identity_file"]).read_text(encoding="utf-8"))
+        )
+        if cfg.get("adversarial_server_url"):
+            adv_client = AdversarialLoopClient(
+                cfg["adversarial_server_url"],
+                customer_identity=cust_priv,
+                adversarial_public=adv_pub,
+                ca_cert_file=cfg.get("adversarial_ca_cert_file"),
+                client_cert_file=cfg.get("adversarial_client_cert_file"),
+                client_key_file=cfg.get("adversarial_client_key_file"),
+            )
+
+    # Resolve active grant automatically if grant_id not hardcoded
+    target_id = str(cfg["target_id"])
+    grant_id = cfg.get("grant_id")
+    grant_rev = cfg.get("grant_revision")
+    if not grant_id or not grant_rev:
+        grants = [
+            g
+            for g in sentry.grants()
+            if target_id in (g.get("targets") or []) and g.get("status", "active") == "active"
+        ]
+        if not grants:
+            raise RuntimeError(f"No active Sentry grant found for target {target_id!r}")
+        best = max(grants, key=lambda g: int(g.get("revision") or 0))
+        grant_id = str(best["grant_id"])
+        grant_rev = int(best["revision"])
+
+    raw_auth_path = cfg.get("provider_auth_path") or cfg.get("codex_auth_path") or ""
+    auth_path = Path(raw_auth_path).expanduser().resolve() if str(raw_auth_path).strip() else None
+
+    synth_settings = SynthesizerSettings(
+        state_dir=Path(cfg["state_dir"]).resolve(),
+        cases_dir=Path(cfg["cases_dir"]).resolve(),
+        providers_yaml=Path(cfg["providers_yaml"]).resolve(),
+        provider_auth_path=auth_path,
+        workbench_socket=Path(cfg["workbench_socket"]).resolve()
+        if cfg.get("workbench_socket")
+        else None,
+        allow_local_workbench_for_tests=bool(cfg.get("allow_local_workbench_for_tests", False)),
+        sentry_match_bin=str(cfg.get("sentry_match_bin", "sentry-match")),
+        provider=str(cfg.get("provider", "openai")),
+        model=str(cfg.get("model", "gpt-5.4")),
+        effort=str(cfg.get("effort", "high")),
+        max_model_calls=int(cfg.get("max_model_calls", 36)),
+        max_minutes=int(cfg.get("max_minutes", 15)),
+        desired_mode=str(cfg.get("desired_mode", "enforce")),
+        duration_seconds=int(cfg.get("duration_seconds", 3600)),
+    )
+
+    applier_cfg = ApplierConfig(
+        grant_id=str(grant_id),
+        grant_revision=int(grant_rev),
+        gateway_url=str(cfg["gateway_url"]),
+        desired_mode=synth_settings.desired_mode,
+        duration_seconds=synth_settings.duration_seconds,
+        max_rounds=int(cfg.get("max_rounds", 3)),
+        max_concurrent_findings=int(cfg.get("max_concurrent_findings", 2)),
+        verify_live_before_patch=bool(cfg.get("verify_live_before_patch", True)),
+        verify_tls=bool(cfg.get("verify_tls", True)),
+        host_header_override=cfg.get("host_header_override"),
+        bypass_max_duration_seconds=int(
+            args.bypass_seconds
+            if args.bypass_seconds is not None
+            else cfg.get("bypass_max_duration_seconds", 1800)
+        ),
+    )
+
+    # Load or obtain FindingsBundle
+    if args.discover:
+        if adv_client is None:
+            raise RuntimeError("adversarial_server_url and Loop identities are required for --discover")
+        discovery_seconds = int(
+            args.discovery_seconds
+            if args.discovery_seconds is not None
+            else cfg.get("discovery_max_duration_seconds", 0)
+        )
+        bundle = adv_client.run_discovery(
+            target_id=target_id,
+            target_url=str(cfg["target_url"]),
+            scope_notes=cfg.get("scope_notes"),
+            max_duration_seconds=discovery_seconds,
+            no_taste_checkpoints=bool(cfg.get("discovery_no_taste_checkpoints", False)),
+            no_skill_checkpoints=bool(cfg.get("discovery_no_skill_checkpoints", True)),
+        )
+    elif args.remote_attempt_dir:
+        if adv_client is None:
+            raise RuntimeError("adversarial_server_url and Loop identities are required for --remote-attempt-dir")
+        bundle = adv_client.extract_existing_attempt(
+            attempt_dir=args.remote_attempt_dir,
+            target_id=target_id,
+        )
+    elif args.sealed_envelope:
+        if cust_priv is None or adv_pub is None:
+            raise RuntimeError("Loop identities are required for --sealed-envelope")
+        env = json.loads(Path(args.sealed_envelope).read_text(encoding="utf-8"))
+        opened = open_loop_envelope(
+            envelope=env,
+            recipient=cust_priv,
+            expected_sender=adv_pub,
+            expected_payload_type=FORMAT_FINDINGS_BUNDLE,
+        )
+        bundle = FindingsBundle.from_dict(opened["body"])
+    else:
+        p = Path(args.findings_json)
+        if p.suffix == ".jsonl":
+            proofs = [
+                ExploitProof.from_dict(json.loads(line))
+                for line in p.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            bundle = FindingsBundle(
+                engagement_id="local",
+                attempt_id="local",
+                target_id=target_id,
+                base_url=str(cfg["target_url"]),
+                extracted_at="",
+                summary=f"Loaded {len(proofs)} finding(s) from {p.name}",
+                findings=tuple(proofs),
+            )
+        else:
+            bundle = FindingsBundle.from_dict(json.loads(p.read_text(encoding="utf-8")))
+
+    engine = SynthesizerEngine(synth_settings, sentry)
+    await engine.start()
+    try:
+        applier = LoopApplier(
+            sentry=sentry,
+            synthesizer=engine,
+            cfg=applier_cfg,
+            adversarial_client=adv_client,
+            receipts_dir=synth_settings.state_dir / "receipts",
+        )
+        receipts = await applier.process_findings_bundle(bundle)
+    finally:
+        await engine.stop()
+
+    output = {
+        "target_id": bundle.target_id,
+        "findings_count": len(bundle.findings),
+        "receipts": [r.to_dict() for r in receipts],
+    }
+    print(json.dumps(output, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

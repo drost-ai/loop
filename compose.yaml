@@ -1,0 +1,63 @@
+# Drost Loop Customer Defense Stack (deployed alongside Drost Sentry).
+#
+# Two-container hostile-data isolation:
+# - `workbench` runs with `network_mode: none`, zero credentials, zero Sentry
+#   tokens, and `/usr/local/bin/sentry-match` on PATH so the Synthesizer agent
+#   can execute Python evasion test suites against Sentry's real matcher safely.
+# - `synthesizer` holds the model provider credentials and scoped Sentry token,
+#   communicates with `workbench` over `/run/workbench/workbench.sock`, talks to
+#   Sentry Platform on the internal Sentry API network, and reaches the configured
+#   LLM provider + Drost Adversarial's mTLS/sealed-envelope endpoint.
+name: drost-loop
+
+services:
+  workbench:
+    image: ${LOOP_IMAGE:-drost-loop:0.2.0}
+    command: ["workbench", "--socket", "/run/workbench/workbench.sock", "--cases-dir", "/cases"]
+    restart: unless-stopped
+    user: "10002:10001"
+    network_mode: none
+    volumes:
+      - cases:/cases
+      - workbench:/run/workbench
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 2
+
+  synthesizer:
+    image: ${LOOP_IMAGE:-drost-loop:0.2.0}
+    profiles: ["job"]
+    depends_on: [workbench]
+    user: "10001:10001"
+    environment:
+      HOME: /var/lib/drost-loop
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - state:/var/lib/drost-loop
+      - cases:/cases
+      - workbench:/run/workbench
+      - ${LOOP_SECRETS_DIR:?set LOOP_SECRETS_DIR}:/run/loop-secrets:ro
+    networks: [sentry, internet]
+    read_only: true
+    tmpfs: ["/tmp:size=128m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    mem_limit: 2g
+
+networks:
+  sentry:
+    external: true
+    name: ${LOOP_SENTRY_NETWORK:-drost-sentry-api}
+  internet: {}
+
+volumes:
+  state: {}
+  cases: {}
+  workbench: {}
