@@ -15,6 +15,8 @@ What it asks of a defence:
   the defence covers, and the virtual patch does too;
 - the virtual patch matches no benign control of any finding in the bundle, so no defence of
   the set breaks legitimate use that another finding recorded;
+- the virtual patch names a route: a deny for the whole site is never installed, because the
+  requests it is tested against stand only for the routes the findings are on;
 - in a revision, the same holds of every request sequence that got past the defence before;
 - where Sentry can be asked, its own preview accepts the patch, with no protected route and
   no labelled benign sample in it;
@@ -120,6 +122,24 @@ class OutputCheck:
                       f"{len(self.accepted())} of {len(self.defenses)} defences pass; {covered} of {len(self.findings)} findings "
                       "are covered by a defence that passes."]
         return "\n".join(lines)
+
+
+def unscoped(predicate: dict[str, Any]) -> str:
+    """Why a virtual patch is not scoped to a route: "" when it is.
+
+    A patch is installed for the route its findings are on. A deny with no route clause, or for
+    everything under `/`, would act on the whole site, and the requests it is tested against
+    stand only for the routes the findings are on."""
+    route = predicate.get("route")
+    if not isinstance(route, dict) or not route:
+        return ("virtual_patch.predicate names no route. A patch is installed for the route its findings are on, never for the "
+                "whole site: give it `route`. A flaw that every route exposes gets a detection rule, and the operator decides "
+                "about a site-wide block.")
+    path = route.get("path")
+    if isinstance(path, dict) and path.get("op") == "prefix" and str(path.get("value") or "").strip() in ("", "/"):
+        return ("virtual_patch.predicate has the prefix `/`, which is the whole site. A patch is installed for the route its "
+                "findings are on: name that route.")
+    return ""
 
 
 def defense_id(engagement_id: str, name: str) -> str:
@@ -270,6 +290,8 @@ async def judge(check: DefenseCheck, bundle: FindingsBundle, matcher: Matcher, l
 
     matched_benign = 0
     if spec.virtual_patch is not None:
+        if whole_site := unscoped(spec.virtual_patch.predicate):
+            check.problems.append(whole_site)
         patch = await put("virtual_patch.predicate", spec.virtual_patch.predicate, attack + benign)
         if patch is not None:
             stopped("virtual_patch.predicate", patch, check.matched)

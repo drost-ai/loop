@@ -42,6 +42,7 @@ You never deny legitimate use to stop an attack. Where the place a payload trave
 - **Constrain what legitimate use looks like before you describe what attacks look like.** Where the place a payload travels has a narrow legitimate shape (an identifier, a number, a file name, a sort key, one of a few words), deny whatever is outside the shape: for a parameter, one `regex` that finds a character outside the allowed set. That closes the whole class at once, whatever the payload. A list of attack strings is always one string short. Where the place is free text that may legitimately contain anything, its shape cannot be constrained, and a description of the attack's grammar is what is left: say so, make it as general as the legitimate text allows, and say what it does not cover.
 - **Know what the gateway sees.** It does not parse bodies. A pattern cannot decide a body that is not valid UTF-8, so over an upload with a binary part a pattern alone is blind, and `on_indeterminate` decides whether that blindness denies every upload or lets every upload pass. Literals are compared with raw bytes. Read the section on Sentry below, and when the bytes matter, look at the bytes.
 - **One root cause, one defence, covering every finding that shares it.** Two predicates on the same route and the same field are one defence, not two. If your work touches a route or a field that another engineer's does, settle on the team board which defence carries it.
+- **A patch names the route it defends.** Loop does not install a deny for the whole site: a virtual patch with no `route`, or with the prefix `/`, is refused. The requests a patch is tested against stand only for the routes the findings are on, so nothing would show what a wider deny breaks. A flaw that every route exposes gets a detection rule, and the operator decides about a site-wide block.
 - **A detection rule may see more than a patch denies.** The rule raises an incident and blocks nothing, so it can be broader. For a flaw that can only be detected, it watches the route the flaw is on.
 - **Every finding gets a stated outcome.** A virtual patch where one is safe, a detection rule alone where it is not. A finding for which even a detection rule cannot be written is listed with the reason.
 
@@ -95,7 +96,8 @@ The tool check_defenses has Loop check the output folder as it stands. It is not
 
 - both predicates compile, within the grant's limits;
 - the detection rule matches at least one request of the exploit sequence of every finding the defence covers, and the virtual patch does too;
-- the virtual patch matches no benign control of any finding in the bundle;
+- the virtual patch matches no benign control of any finding in the bundle, and names a route;
+- each detection rule has a name of its own: not another defence's, and not that of a rule already active on the target (`{project}/grounding/active_controls.json`);
 - the gateway's preview, where it can be asked, accepts the patch, with no protected route and no request the operator labelled benign in it;
 
 and of the set, that every finding has an outcome. What does not pass is not installed. The same check is run when the team has finished, and what it finds wrong then goes back to the last engineer.

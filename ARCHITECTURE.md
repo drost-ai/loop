@@ -107,6 +107,7 @@ A revision changes only what the validation calls for. Loop compares the output 
 - both predicates compile, within the grant's limits on clauses and on body bytes inspected;
 - the detection rule matches at least one request of the exploit sequence of every finding the defence covers, and the virtual patch does too;
 - the virtual patch matches no benign control of any finding in the bundle;
+- the virtual patch names a route, and not the prefix `/`: a deny for the whole site is never installed, because the requests a patch is tested against stand only for the routes the findings are on;
 - in a revision, both match a request of every sequence that got past the defence;
 - Sentry's impact preview, asked live, accepts the patch with no protected route and no operator-labelled benign request in it;
 - its detection rule has a name of its own.

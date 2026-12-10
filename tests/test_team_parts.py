@@ -306,6 +306,19 @@ def test_the_check_refuses_what_must_not_be_installed(tmp_path: Path, sentry_mat
     assert "RESULT: the output does not pass. 0 of 6 defences pass; 0 of 4 findings are covered" in report
     assert "these findings have no outcome" in report and "F-002, F-003, F-004" in report
 
+    # A deny for the whole site is never installed: a patch names the route its findings are on.
+    everywhere = {"methods": ["GET"], "query": [{"name": "sort", "op": "regex", "value": "[^A-Za-z0-9_]"}]}
+    under_root = {**everywhere, "route": {"path": {"op": "prefix", "value": "/"}}}
+    wide = checked(project, SentryMatcher(sentry_match_bin), {
+        "defenses/no_route.json": defence_file("no_route", ["F-001"], patch=everywhere, detection=everywhere),
+        "defenses/whole_site.json": defence_file("whole_site", ["F-002"], patch=under_root, detection=under_root),
+        # A detection rule blocks nothing, so it may watch every route.
+        "defenses/watching.json": defence_file("watching", ["F-004"], patch=None, detection={"methods": ["GET"]}, cls="detect_only_logic"),
+    })
+    said = {item.name: " | ".join(item.problems) for item in wide.defenses}
+    assert "names no route" in said["no_route"] and "never for the whole site" in said["no_route"]
+    assert "has the prefix `/`, which is the whole site" in said["whole_site"] and said["watching"] == ""
+
     # A finding is covered or left out, never both; and an empty folder leaves every finding without an outcome.
     both = checked(project, SentryMatcher(sentry_match_bin), {
         "defenses/idor_invoices.json": defence_file("idor_invoices", ["F-004"], patch=None, detection=INVOICES, cls="detect_only_logic"),
