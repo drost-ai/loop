@@ -415,15 +415,20 @@ class LoopApplier:
                 }
                 to_validate = self._enforced_findings(installed, went_in)
 
+            resume_in_revise = ckpt is not None and ckpt.phase == "revise"
             while to_validate:
-                self._save_checkpoint(case_id=engagement.case_id, status="running", phase="validate", round_=round_,
-                                      synthesis_round=synth_round, result=result, installed=installed,
-                                      validations=validations, notes=notes)
-                already_done = {
-                    fid: next((v for v in reversed(items) if v.round == round_ and v.verdict in ("shield_held", "shield_bypassed")), None)
-                    for fid, items in validations.items()
-                }
-                pending_findings = [fid for fid in to_validate if already_done.get(fid) is None]
+                if resume_in_revise:
+                    resume_in_revise = False
+                    pending_findings = []
+                else:
+                    self._save_checkpoint(case_id=engagement.case_id, status="running", phase="validate", round_=round_,
+                                          synthesis_round=synth_round, result=result, installed=installed,
+                                          validations=validations, notes=notes)
+                    already_done = {
+                        fid: next((v for v in reversed(items) if v.round == round_ and v.verdict in ("shield_held", "shield_bypassed")), None)
+                        for fid, items in validations.items()
+                    }
+                    pending_findings = [fid for fid in to_validate if already_done.get(fid) is None]
                 if pending_findings:
                     for item in (await self._validate(installed, pending_findings, round_,
                                                       on_item=lambda it: self._record_validation(
