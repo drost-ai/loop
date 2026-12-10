@@ -261,6 +261,9 @@ class LoopApplier:
             live=snap.live_checks(),
             notes=list(snap.notes),
         )
+        if inst.state == FAILED:
+            log.warning("resumed defence %s was %s; reinstalling defence", snap.name, inst.state)
+            return None
         if inst.action_id:
             try:
                 act = await asyncio.to_thread(self.sentry.get_action, inst.action_id)
@@ -866,7 +869,7 @@ class LoopApplier:
                 "external_findings": self._external_findings(spec),
             },
             "reason": self._covers(spec, spec.virtual_patch.reason),
-            "idempotency_key": f"{self.run_id}-{spec.defense_id}-{suffix}",
+            "idempotency_key": f"{self.run_id}-{spec.defense_id}-{suffix}-{preview_id}"[:128],
             "deny": spec.virtual_patch.predicate,
             "agent_name": AGENT_NAME,
             "agent_version": __version__,
