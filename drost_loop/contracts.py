@@ -155,6 +155,49 @@ class HTTPExchange:
         raw = self.body.encode("utf-8").replace("\ufffd".encode("utf-8"), b"\xff")
         return replace(self, body="", body_base64=base64.b64encode(raw).decode("ascii"))
 
+    def with_binary_multipart_sibling(self) -> "HTTPExchange | None":
+        """For a multipart/form-data exchange whose proof body is pure UTF-8 text (for instance, an
+        ASCII reconstruction that omitted raw binary file bytes), return a wire variant carrying an
+        additional binary PNG part. Returns None when not multipart, already non-UTF-8, or already
+        marked lossy with U+FFFD (which `with_lost_bytes_restored` handles)."""
+        if self.body_is_lossy():
+            return None
+        ct = self.content_type
+        if not ct:
+            for k, v in self.headers.items():
+                if k.lower() == "content-type":
+                    ct = v
+                    break
+        if "multipart/form-data" not in ct.lower():
+            return None
+        m = re.search(r'boundary=(?:"([^"]+)"|([^\s;]+))', ct, flags=re.IGNORECASE)
+        if not m:
+            return None
+        boundary = (m.group(1) or m.group(2) or "").strip()
+        if not boundary:
+            return None
+        raw = self.body_bytes()
+        if not raw:
+            return None
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None  # already carries true non-UTF-8 bytes
+        closing = f"--{boundary}--".encode("ascii")
+        idx = raw.rfind(closing)
+        if idx < 0:
+            return None
+        png_part = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="_loop_binary_probe"; filename="probe.png"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+        ).encode("ascii") + b"\x89PNG\r\n\x1a\n\x00\xff\r\n"
+        prefix = raw[:idx]
+        if prefix and not prefix.endswith(b"\r\n"):
+            prefix = prefix.rstrip(b"\n") + b"\r\n"
+        merged = prefix + png_part + raw[idx:]
+        return replace(self, body="", body_base64=base64.b64encode(merged).decode("ascii"))
+
     def wire_query(self) -> str:
         """The query string as it goes on the wire: `raw_query` as given, or the `query` map form-encoded."""
         if self.raw_query:
@@ -753,6 +796,20 @@ class FindingValidation:
             "attempt_id": self.attempt_id,
             "note": self.note,
         }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "FindingValidation":
+        return cls(
+            finding_id=str(raw["finding_id"]),
+            verdict=str(raw["verdict"]),
+            round=int(raw["round"]),
+            defense_name=str(raw.get("defense_name") or ""),
+            variants_tested=int(raw.get("variants_tested") or 0),
+            technique_summary=str(raw.get("technique_summary") or ""),
+            winning_bypass_sequence=tuple(HTTPExchange.from_dict(x) for x in (raw.get("winning_bypass_sequence") or [])),
+            attempt_id=str(raw.get("attempt_id") or ""),
+            note=str(raw.get("note") or ""),
+        )
 
 
 @dataclass(frozen=True)

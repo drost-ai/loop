@@ -31,6 +31,7 @@
   "max_rounds": 3,
   "max_concurrent_validations": 1,
   "on_exhausted_bypass": "keep",
+  "allow_site_wide_patches": false,
   "desired_mode": "enforce",
   "duration_seconds": 3600,
   "verify_live_before_patch": true,

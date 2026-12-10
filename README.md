@@ -41,12 +41,14 @@ Drost Loop uses **verified exploit proofs** as the input for **route- and carrie
 - **Honest patchability.** `edge_patchable` and `structural_guard` findings get a patch. Flaws that are the same on the wire as legitimate use (`detect_only_logic`, such as horizontal IDOR) get a detection rule and no block. A finding the team could give nothing is reported as `not_addressed`, with the reason.
 - **Signed and sealed transport.** Communication with the adversarial controller uses TLS 1.3 mTLS wrapping `Ed25519`-signed, ephemeral-`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305` sealed envelopes (`drost.loop.sealed-envelope.v1`).
 
+- **Shape-first predicates and structured body fields.** Sentry evaluates positive shape allowlists (`not_regex`, `not_equals` across all occurrences of a parameter, header or body field), bounded `body.multipart` part matchers (immune to sibling binary file uploads), and bounded `body.json` path matchers (failing closed on duplicate JSON keys and malformed framing), grounded by sanitized per-field shape counts (`field_shapes`) from live `route-shapes`.
+- **Multi-finding root-cause citations and `--resume` recovery.** One root-cause defence natively cites every finding and proof digest it covers (`external_findings`) on Sentry actions, detection rules, and escalated incident signals. Each run checkpoints progress under `runs/<run_id>.json` alongside the SQLite team board so `drost-loop run --config ... --resume <run_id>` resumes cleanly after an interruption without repeating completed rounds or validations.
+
 ### What it does not do
 
-- It defends at the HTTP edge with what Sentry's predicates can express. Sentry does not parse request bodies: a patch for a payload inside a multipart or JSON body matches bytes, not fields. Where the place a payload travels is free text, no predicate separates attack from legitimate use cleanly, and the honest result is a partial patch or a detection rule.
-- Loop's checks test a defence against the requests in the bundle: a handful of attacks and a handful of legitimate requests. In Sentry's `hit_only` mode there is no traffic baseline, so those requests and the operator's labelled samples are all that stand for legitimate use.
-- A patch has a lifetime (`duration_seconds`) and then expires. Loop does not renew it and does not know when the application's code has been fixed.
-- An interrupted run is not resumed.
+- Where the place a payload travels is genuinely free text (for instance prose with arbitrary spaces and punctuation), no edge allowlist separates every attack from legitimate prose without risk; the honest result is a targeted grammar shield (where safe) plus a custom detection rule.
+- Loop's checks test a defence against the requests in the bundle: a handful of attacks and a handful of legitimate requests. In Sentry's `hit_only` mode there is no stored traffic baseline, so those requests, sanitized `field_shapes`, and the operator's labelled samples stand for legitimate use.
+- A patch has a lifetime (`duration_seconds`) and then expires. Loop does not know when the application's source code has been fixed.
 
 ---
 
@@ -96,7 +98,7 @@ docker compose run --rm synthesizer \
 
 The image builds `sentry-match` from Sentry (`SENTRY_REF`) and the build fails if it cannot read exact request bytes. When paired with a Drost Adversarial validation controller over mTLS, pass `--discover` (or `--remote-attempt-dir <dir>`) to run discovery first; with a controller configured, every enforced patch is attacked again. Without one, patches are installed and reported `enforced_unverified`.
 
-What a run leaves under `state_dir`: `receipts/` (one sealed receipt per finding and one summary of the engagement), `traces/` (what every member of the team did, in order) and `boards/` (the team board).
+What a run leaves under `state_dir`: `receipts/` (one sealed receipt per finding and one summary of the engagement), `runs/` (durable run checkpoints for `--resume <run_id>`), `traces/` (what every member of the team did, in order) and `boards/` (the SQLite team board).
 
 ---
 

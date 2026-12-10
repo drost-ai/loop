@@ -22,6 +22,7 @@ and Sentry's matcher, over the findings bundle it holds in memory.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -33,7 +34,7 @@ from tess_core import SessionOptions, ToolDefinition, start_runtime
 from .contracts import DefenseSpec, FindingsBundle, ValidationReport
 from .matcher import Matcher
 from .sentry_client import SentryClient
-from .team.checks import DefenseCheck, OutputCheck
+from .team.checks import DefenseCheck, OutputCheck, defense_id, judge
 from .team.pipeline import Shape, Team
 from .team.project import Grounding, Project
 from .trace import EngagementTrace
@@ -60,6 +61,7 @@ class SynthesizerSettings:
     effort: str = "high"
     desired_mode: str = "enforce"
     duration_seconds: int = 3600
+    allow_site_wide_patches: bool = False
     shape: Shape = field(default_factory=Shape)
 
     def resolved_auth_path(self) -> Path | None:
@@ -105,13 +107,14 @@ class SynthesisResult:
 class EngagementSynthesis:
     """The Synthesizer's work on one engagement."""
 
-    def __init__(self, engine: "SynthesizerEngine", bundle: FindingsBundle, grounding: Grounding, run_id: str) -> None:
+    def __init__(self, engine: "SynthesizerEngine", bundle: FindingsBundle, grounding: Grounding, run_id: str,
+                 *, case_id: str | None = None, reuse_existing: bool = False) -> None:
         settings = engine.settings
         shape = settings.shape
         readers = 1 if len(bundle.findings) == 1 else shape.readers
         self.engine, self.bundle, self.run_id = engine, bundle, run_id
-        self.project = Project(settings.cases_dir, bundle, grounding, readers=readers)
-        self.project.stage()
+        self.project = Project(settings.cases_dir, bundle, grounding, readers=readers, case_id=case_id)
+        self.project.stage(reuse_existing=reuse_existing)
         self.case_id = self.project.case_id
         self.trace = EngagementTrace(settings.state_dir / "traces", self.case_id)
         self.bench = Workbench(settings.cases_dir, self.case_id, socket_path=settings.workbench_socket, local=settings.local_workbench)
@@ -124,15 +127,49 @@ class EngagementSynthesis:
             open_session=engine.open_session, bench=self.bench, project=self.project, matcher=engine.matcher, trace=self.trace,
             board_path=settings.state_dir / "boards" / f"{self.case_id}.db", shape=shape, preview=preview,
             desired_mode=settings.desired_mode, duration_seconds=settings.duration_seconds,
-            synthesizer_mode=f"tess-core-team:{settings.provider}:{settings.resolved_model()}:{settings.effort}")
+            synthesizer_mode=f"tess-core-team:{settings.provider}:{settings.resolved_model()}:{settings.effort}",
+            allow_site_wide_patches=settings.allow_site_wide_patches)
+        if reuse_existing:
+            self.team.reload_board()
         self.current: dict[str, Accepted] = {}  # the set as it stands after the last pass
         self.round = 0
         log.info("engagement %s: case folder %s, %d finding(s), %d reader(s)", bundle.engagement_id, self.case_id,
                  len(bundle.findings), readers)
 
+    async def rebuild_accepted(self, name: str, text: str, revision: int) -> Accepted:
+        """Reconstruct an Accepted defence from checkpointed file text and evaluate its offline check."""
+        settings = self.engine.settings
+        mode_tag = f"tess-core-team:{settings.provider}:{settings.resolved_model()}:{settings.effort}"
+        spec = DefenseSpec.from_file(
+            json.loads(text),
+            bundle=self.bundle,
+            defense_id=defense_id(self.bundle.engagement_id, name),
+            revision=revision,
+            desired_mode=settings.desired_mode,
+            duration_seconds=settings.duration_seconds,
+            synthesizer_mode=mode_tag,
+        )
+        path = f"{self.project.places.output}/defenses/{name}.json"
+        # Ensure the output folder in the workbench also holds the restored defence text for future revisions.
+        await self.bench.write(path, text.encode("utf-8"))
+        check = DefenseCheck(name=name, path=path, spec=spec, text=text)
+        from .team.project import proof_samples
+        benign: list[dict[str, Any]] = []
+        for proof in self.bundle.findings:
+            benign += proof_samples(proof)[1]
+            benign += [control.with_lost_bytes_restored().sample(f"benign-bytes:{proof.finding_id}:{at}")
+                       for at, control in enumerate(proof.benign_controls) if control.body_is_lossy()]
+            benign += [sib.sample(f"benign-multipart-bytes:{proof.finding_id}:{at}")
+                       for at, control in enumerate(proof.benign_controls)
+                       if (sib := control.with_binary_multipart_sibling()) is not None]
+        await judge(check, self.bundle, self.engine.matcher, self.project.grounding.limits, benign, self.team.bypasses,
+                    allow_site_wide=settings.allow_site_wide_patches)
+        return Accepted(spec=spec, check=check, text=text)
+
     async def synthesize(self) -> SynthesisResult:
         """The first pass: readers, their cross-check, the board, then the engineers."""
-        await self.team.read()
+        if not self.team.board:
+            await self.team.read()
         self.round = 1
         check = await self.team.engineering(1)
         return await self._result(check, held={}, bypassed=None)
@@ -316,10 +353,11 @@ class SynthesizerEngine:
             self._by_session[opened.id] = options
             return opened
 
-    async def open(self, bundle: FindingsBundle, grounding: Grounding, run_id: str) -> EngagementSynthesis:
+    async def open(self, bundle: FindingsBundle, grounding: Grounding, run_id: str,
+                   *, case_id: str | None = None, reuse_existing: bool = False) -> EngagementSynthesis:
         if self.runtime is None:
             raise RuntimeError("SynthesizerEngine.start() must be called first")
-        return EngagementSynthesis(self, bundle, grounding, run_id)
+        return EngagementSynthesis(self, bundle, grounding, run_id, case_id=case_id, reuse_existing=reuse_existing)
 
 
 __all__ = ["Accepted", "EngagementSynthesis", "SynthesisResult", "SynthesizerEngine", "SynthesizerSettings"]

@@ -39,6 +39,7 @@ from typing import Any, Callable
 
 from . import AGENT_NAME, __version__
 from .adversarial_client import AdversarialLoopClient
+from .checkpoint import InstalledSnapshot, RunCheckpoint
 from .contracts import (
     STATE_ABORTED,
     STATE_DETECT_ONLY,
@@ -153,6 +154,7 @@ class LoopApplier:
         adversarial_client: AdversarialLoopClient | None = None,
         custom_bypass_verifier: BypassVerifierFn | None = None,
         receipts_dir: Path | None = None,
+        runs_dir: Path | None = None,
     ) -> None:
         self.sentry = sentry
         self.synthesizer = synthesizer
@@ -160,39 +162,256 @@ class LoopApplier:
         self.adversarial = adversarial_client
         self.custom_bypass_verifier = custom_bypass_verifier
         self.receipts_dir = receipts_dir
+        self.runs_dir = runs_dir if runs_dir is not None else (synthesizer.settings.state_dir / "runs")
+
+    # ------------------------------------------------------------------ checkpointing
+
+    def _snapshot_installed(self, inst: Installed) -> InstalledSnapshot:
+        return InstalledSnapshot(
+            name=inst.spec.name,
+            accepted_text=inst.accepted.text,
+            revision=inst.spec.revision,
+            state=inst.state,
+            rule_id=inst.rule_id,
+            action_id=inst.action_id,
+            mode=inst.mode,
+            policy_id=inst.policy_id,
+            policy_revision=inst.policy_revision,
+            action_state=inst.action_state,
+            sentry_verification=inst.sentry_verification,
+            preview_id=inst.preview_id,
+            preview_state=inst.preview_state,
+            protected_violations=inst.protected_violations,
+            incident_id=inst.incident_id,
+            live={
+                fid: {
+                    "exploit_replays": lc.exploit_replays,
+                    "exploit_replays_blocked": lc.exploit_replays_blocked,
+                    "exploit_replays_blocked_elsewhere": lc.exploit_replays_blocked_elsewhere,
+                    "exploit_replay_errors": lc.exploit_replay_errors,
+                    "benign_controls": lc.benign_controls,
+                    "benign_controls_passed": lc.benign_controls_passed,
+                }
+                for fid, lc in inst.live.items()
+            },
+            notes=list(inst.notes),
+        )
+
+    def _save_checkpoint(
+        self,
+        *,
+        case_id: str,
+        status: str,
+        phase: str,
+        round_: int,
+        synthesis_round: int,
+        result: SynthesisResult | None,
+        installed: dict[str, Installed],
+        validations: dict[str, list[FindingValidation]],
+        notes: list[str],
+        failure: str = "",
+    ) -> None:
+        if self.runs_dir is None:
+            return
+        ckpt = RunCheckpoint(
+            run_id=self.run_id,
+            case_id=case_id,
+            bundle=self.bundle,
+            status=status,
+            phase=phase,
+            round=round_,
+            synthesis_round=synthesis_round,
+            baseline_blocked=sorted(self.baseline.blocked),
+            baseline_unanswered=sorted(self.baseline.unanswered),
+            accepted_texts={
+                name: {"text": acc.text, "revision": acc.spec.revision}
+                for name, acc in (result.defenses.items() if result else {})
+            },
+            changed=sorted(result.changed) if result else [],
+            removed=sorted(result.removed) if result else [],
+            unaddressed=dict(result.unaddressed) if result else {},
+            uncovered=dict(result.uncovered) if result else {},
+            model_calls=result.model_calls if result else 0,
+            final_message=result.final_message if result else "",
+            report=result.report if result else "",
+            installed={name: self._snapshot_installed(inst) for name, inst in installed.items()},
+            validations={fid: list(items) for fid, items in validations.items() if items},
+            notes=list(notes),
+            failure=failure,
+        )
+        ckpt.save(self.runs_dir)
+
+    async def _reconcile_installed(self, engagement: EngagementSynthesis, snap: InstalledSnapshot) -> Installed | None:
+        """Restore an Installed defence from a checkpoint and verify its Sentry action still stands."""
+        accepted = await engagement.rebuild_accepted(snap.name, snap.accepted_text, snap.revision)
+        inst = Installed(
+            accepted=accepted,
+            state=snap.state,
+            rule_id=snap.rule_id,
+            action_id=snap.action_id,
+            mode=snap.mode,
+            policy_id=snap.policy_id,
+            policy_revision=snap.policy_revision,
+            action_state=snap.action_state,
+            sentry_verification=snap.sentry_verification,
+            preview_id=snap.preview_id,
+            preview_state=snap.preview_state,
+            protected_violations=snap.protected_violations,
+            incident_id=snap.incident_id,
+            live=snap.live_checks(),
+            notes=list(snap.notes),
+        )
+        if inst.action_id:
+            try:
+                act = await asyncio.to_thread(self.sentry.get_action, inst.action_id)
+                st = str(act.get("state") or "")
+                inst.action_state = st
+                inst.sentry_verification = str((act.get("verification") or {}).get("state") or "")
+                if st in {"denied", "failed", "expired", "reverted", "revoked", "revoking", "superseded"}:
+                    log.warning("resumed action %s on %s is %s; reinstalling defence", inst.action_id, snap.name, st)
+                    return None
+            except SentryError as err:
+                if err.status == 404:
+                    return None
+        return inst
 
     # ------------------------------------------------------------------ the whole engagement
 
-    async def process_findings_bundle(self, bundle: FindingsBundle) -> list[VerificationReceipt]:
-        bundle.validate()
+    async def process_findings_bundle(
+        self,
+        bundle: FindingsBundle | None = None,
+        *,
+        resume_run_id: str | None = None,
+    ) -> list[VerificationReceipt]:
         cfg = self.cfg
-        run_id = f"lr_{uuid.uuid4().hex[:16]}"
+        ckpt: RunCheckpoint | None = None
+        if resume_run_id:
+            if self.runs_dir is None:
+                raise RuntimeError("runs_dir is required to resume an interrupted run")
+            ckpt = RunCheckpoint.load(self.runs_dir, resume_run_id)
+            bundle = ckpt.bundle
+            run_id = ckpt.run_id
+            log.info("resuming engagement %s (run_id=%s, case=%s, phase=%s, round=%d)",
+                     bundle.engagement_id, run_id, ckpt.case_id, ckpt.phase, ckpt.round)
+        else:
+            if bundle is None:
+                raise ValueError("bundle is required unless resume_run_id is given")
+            run_id = f"lr_{uuid.uuid4().hex[:16]}"
+        bundle.validate()
         self.run_id, self.bundle = run_id, bundle
         self.target_url = (cfg.gateway_url or bundle.base_url).rstrip("/")
         installed: dict[str, Installed] = {}
         validations: dict[str, list[FindingValidation]] = {finding.finding_id: [] for finding in bundle.findings}
         result: SynthesisResult | None = None
-        notes: list[str] = []
+        notes: list[str] = list(ckpt.notes) if ckpt else []
         failure = ""
         engagement: EngagementSynthesis | None = None
+        round_ = ckpt.round if ckpt else 1
+        synth_round = ckpt.synthesis_round if ckpt else 0
         try:
             grounding = await asyncio.to_thread(collect_grounding, self.sentry, bundle.target_id, cfg.grant_id,
                                                 matcher_max_inspect_bytes=cfg.sentry_max_inspect_bytes)
-            self.baseline = await self._baseline()
-            engagement = await self.synthesizer.open(bundle, grounding, run_id)
-            result = await engagement.synthesize()
-            notes += result.notes
-            log.info("synthesis round 1: %d defence(s) accepted, %d finding(s) left without one", len(result.defenses),
-                     len(result.unaddressed) + len(result.uncovered))
-            for name in self._order(result.defenses):
-                installed[name] = await self._install(result.defenses[name], previous=None)
-            engagement.standing({name: inst.accepted for name, inst in installed.items()})
+            if ckpt is not None:
+                self.baseline = Baseline(blocked=set(ckpt.baseline_blocked), unanswered=set(ckpt.baseline_unanswered))
+                for fid, items in ckpt.validations.items():
+                    if fid in validations:
+                        validations[fid] = list(items)
+                engagement = await self.synthesizer.open(bundle, grounding, run_id, case_id=ckpt.case_id, reuse_existing=True)
+                for items in validations.values():
+                    for item in items:
+                        if item.verdict == "shield_bypassed" and item.winning_bypass_sequence:
+                            known = engagement.team.bypasses.setdefault(item.finding_id, [])
+                            if item.winning_bypass_sequence not in known:
+                                known.append(item.winning_bypass_sequence)
+            else:
+                self.baseline = await self._baseline()
+                engagement = await self.synthesizer.open(bundle, grounding, run_id)
 
-            round_ = 1
-            to_validate = self._enforced_findings(installed, set(installed))
+            if ckpt is not None and synth_round >= 1:
+                engagement.round = synth_round
+                rebuilt_defs: dict[str, Accepted] = {}
+                for name, meta in ckpt.accepted_texts.items():
+                    rebuilt_defs[name] = await engagement.rebuild_accepted(name, meta["text"], meta["revision"])
+                result = SynthesisResult(
+                    round=synth_round,
+                    defenses=rebuilt_defs,
+                    changed=set(ckpt.changed),
+                    removed=set(ckpt.removed),
+                    unaddressed=dict(ckpt.unaddressed),
+                    uncovered=dict(ckpt.uncovered),
+                    notes=[],
+                    model_calls=ckpt.model_calls,
+                    final_message=ckpt.final_message,
+                    report=ckpt.report,
+                )
+                for name, snap in ckpt.installed.items():
+                    if restored_inst := await self._reconcile_installed(engagement, snap):
+                        installed[name] = restored_inst
+                # Finish installing any Round 1 or pending revision defences that had not yet been installed.
+                if synth_round == 1:
+                    for name in self._order(result.defenses):
+                        if name not in installed:
+                            installed[name] = await self._install(result.defenses[name], previous=None)
+                            self._save_checkpoint(case_id=engagement.case_id, status="running", phase="install", round_=round_,
+                                                  synthesis_round=synth_round, result=result, installed=installed,
+                                                  validations=validations, notes=notes)
+                elif synth_round > round_:
+                    for name in self._order({n: result.defenses[n] for n in result.changed if n in result.defenses}):
+                        cur_inst = installed.get(name)
+                        if cur_inst is None or cur_inst.spec.revision < result.defenses[name].spec.revision:
+                            installed[name] = await self._install(result.defenses[name], previous=cur_inst)
+                            self._save_checkpoint(case_id=engagement.case_id, status="running", phase="install", round_=round_,
+                                                  synthesis_round=synth_round, result=result, installed=installed,
+                                                  validations=validations, notes=notes)
+                    for name in result.removed:
+                        if gone := installed.pop(name, None):
+                            await self._release(gone, f"removed by the revision that answers validation round {round_}")
+                    round_ = synth_round
+                engagement.standing({name: inst.accepted for name, inst in installed.items()})
+            else:
+                self._save_checkpoint(case_id=engagement.case_id, status="running", phase="synthesis", round_=1,
+                                      synthesis_round=0, result=None, installed=installed, validations=validations, notes=notes)
+                result = await engagement.synthesize()
+                synth_round = 1
+                notes += result.notes
+                log.info("synthesis round 1: %d defence(s) accepted, %d finding(s) left without one", len(result.defenses),
+                         len(result.unaddressed) + len(result.uncovered))
+                self._save_checkpoint(case_id=engagement.case_id, status="running", phase="install", round_=1,
+                                      synthesis_round=synth_round, result=result, installed=installed, validations=validations,
+                                      notes=notes)
+                for name in self._order(result.defenses):
+                    installed[name] = await self._install(result.defenses[name], previous=None)
+                    self._save_checkpoint(case_id=engagement.case_id, status="running", phase="install", round_=1,
+                                          synthesis_round=synth_round, result=result, installed=installed,
+                                          validations=validations, notes=notes)
+                engagement.standing({name: inst.accepted for name, inst in installed.items()})
+
+            if round_ == 1:
+                to_validate = self._enforced_findings(installed, set(installed))
+            else:
+                changed_names = set(result.changed) if result and result.changed else set(installed)
+                went_in = {
+                    name for name in changed_names
+                    if name in installed and (not result or name not in result.defenses
+                                              or installed[name].spec.behaviour_digest() == result.defenses[name].spec.behaviour_digest())
+                }
+                to_validate = self._enforced_findings(installed, went_in)
+
             while to_validate:
-                for item in (await self._validate(installed, to_validate, round_)).findings:
-                    validations[item.finding_id].append(item)
+                self._save_checkpoint(case_id=engagement.case_id, status="running", phase="validate", round_=round_,
+                                      synthesis_round=synth_round, result=result, installed=installed,
+                                      validations=validations, notes=notes)
+                already_done = {
+                    fid: next((v for v in reversed(items) if v.round == round_ and v.verdict in ("shield_held", "shield_bypassed")), None)
+                    for fid, items in validations.items()
+                }
+                pending_findings = [fid for fid in to_validate if already_done.get(fid) is None]
+                if pending_findings:
+                    for item in (await self._validate(installed, pending_findings, round_,
+                                                      on_item=lambda it: self._record_validation(
+                                                          it, validations, engagement.case_id, round_, synth_round, result, installed, notes
+                                                      ))).findings:
+                        pass  # recorded live via on_item
                 latest = [items[-1] for items in validations.values() if items]
                 report = ValidationReport(bundle.engagement_id, bundle.target_id, round_, tuple(latest))
                 if not report.bypassed():
@@ -202,13 +421,23 @@ class LoopApplier:
                                  + ", ".join(report.bypassed()) + ".")
                     break
                 log.warning("validation round %d: bypassed %s; the team revises", round_, ", ".join(report.bypassed()))
+                self._save_checkpoint(case_id=engagement.case_id, status="running", phase="revise", round_=round_,
+                                      synthesis_round=synth_round, result=result, installed=installed,
+                                      validations=validations, notes=notes)
                 result = await engagement.revise(report)
+                synth_round = engagement.round
                 notes += result.notes
+                self._save_checkpoint(case_id=engagement.case_id, status="running", phase="install", round_=round_,
+                                      synthesis_round=synth_round, result=result, installed=installed,
+                                      validations=validations, notes=notes)
                 if not result.changed and not result.removed:
                     notes.append(f"The revision after validation round {round_} changed no defence of a bypassed finding.")
                     break
                 for name in self._order({name: result.defenses[name] for name in result.changed}):
                     installed[name] = await self._install(result.defenses[name], previous=installed.get(name))
+                    self._save_checkpoint(case_id=engagement.case_id, status="running", phase="install", round_=round_,
+                                          synthesis_round=synth_round, result=result, installed=installed,
+                                          validations=validations, notes=notes)
                 for name in result.removed:
                     if gone := installed.pop(name, None):
                         await self._release(gone, "removed by the revision that answers validation round " + str(round_))
@@ -218,6 +447,9 @@ class LoopApplier:
                 round_ += 1
                 went_in = {name for name in result.changed if installed[name].accepted is result.defenses[name]}
                 to_validate = self._enforced_findings(installed, went_in)
+                self._save_checkpoint(case_id=engagement.case_id, status="running", phase="validate", round_=round_,
+                                      synthesis_round=synth_round, result=result, installed=installed,
+                                      validations=validations, notes=notes)
 
             if cfg.on_exhausted_bypass == "revoke":
                 await self._revoke_bypassed(installed, validations)
@@ -226,12 +458,50 @@ class LoopApplier:
             failure = f"{type(err).__name__}: {err}"
         finally:
             if engagement is not None:
+                self._save_checkpoint(
+                    case_id=engagement.case_id,
+                    status="failed" if failure else "completed",
+                    phase="failed" if failure else "done",
+                    round_=round_,
+                    synthesis_round=synth_round,
+                    result=result,
+                    installed=installed,
+                    validations=validations,
+                    notes=notes,
+                    failure=failure,
+                )
                 await engagement.close()
 
         await self._observe(installed)
         receipts = [self._receipt(proof, installed, validations[proof.finding_id], result, failure) for proof in bundle.findings]
         self._write(receipts, installed, validations, result, notes, failure)
         return receipts
+
+    def _record_validation(
+        self,
+        item: FindingValidation,
+        validations: dict[str, list[FindingValidation]],
+        case_id: str,
+        round_: int,
+        synth_round: int,
+        result: SynthesisResult | None,
+        installed: dict[str, Installed],
+        notes: list[str],
+    ) -> None:
+        existing = [v for v in validations[item.finding_id] if v.round != round_]
+        existing.append(item)
+        validations[item.finding_id] = existing
+        self._save_checkpoint(
+            case_id=case_id,
+            status="running",
+            phase="validate",
+            round_=round_,
+            synthesis_round=synth_round,
+            result=result,
+            installed=installed,
+            validations=validations,
+            notes=notes,
+        )
 
     async def _observe(self, installed: dict[str, Installed]) -> None:
         """Ask Sentry how each action in force stands now: its state, and what Sentry's own probes
@@ -642,10 +912,22 @@ class LoopApplier:
 
     # ------------------------------------------------------------------ validation
 
-    async def _validate(self, installed: dict[str, Installed], findings: list[str], round_: int) -> ValidationReport:
+    async def _validate(
+        self,
+        installed: dict[str, Installed],
+        findings: list[str],
+        round_: int,
+        *,
+        on_item: Callable[[FindingValidation], None] | None = None,
+    ) -> ValidationReport:
         """Have Drost Adversarial attack these findings again, and gather its verdicts."""
         gate = asyncio.Semaphore(max(1, self.cfg.max_concurrent_validations))
         by_finding = {finding: inst for inst in installed.values() if inst.state == ENFORCED for finding in inst.spec.finding_ids}
+
+        def finish(val: FindingValidation) -> FindingValidation:
+            if on_item is not None:
+                on_item(val)
+            return val
 
         async def one(finding: str) -> FindingValidation:
             inst = by_finding[finding]
@@ -655,15 +937,15 @@ class LoopApplier:
                     verdict = await self._bypass_verdict(proof, round_, inst.spec)
                 except Exception as err:  # noqa: BLE001  no verdict is its own outcome: never a pass
                     log.warning("validation of %s reached no verdict: %s", finding, err)
-                    return FindingValidation(finding, VALIDATION_NOT_RUN, round_, inst.spec.name, note=f"{type(err).__name__}: {err}"[:600])
+                    return finish(FindingValidation(finding, VALIDATION_NOT_RUN, round_, inst.spec.name, note=f"{type(err).__name__}: {err}"[:600]))
             if verdict is None:
-                return FindingValidation(finding, VALIDATION_NOT_RUN, round_, inst.spec.name,
-                                         note="No Drost Adversarial endpoint is configured, so the patch was not attacked again.")
+                return finish(FindingValidation(finding, VALIDATION_NOT_RUN, round_, inst.spec.name,
+                                                note="No Drost Adversarial endpoint is configured, so the patch was not attacked again."))
             if verdict.finding_id != finding:
-                return FindingValidation(finding, VALIDATION_NOT_RUN, round_, inst.spec.name,
-                                         note=f"The verdict that came back is for {verdict.finding_id!r}.")
-            return FindingValidation(finding, verdict.verdict, round_, inst.spec.name, verdict.variants_tested_count,
-                                     verdict.bypass_technique_summary, verdict.winning_bypass_sequence, verdict.attempt_id)
+                return finish(FindingValidation(finding, VALIDATION_NOT_RUN, round_, inst.spec.name,
+                                                note=f"The verdict that came back is for {verdict.finding_id!r}."))
+            return finish(FindingValidation(finding, verdict.verdict, round_, inst.spec.name, verdict.variants_tested_count,
+                                            verdict.bypass_technique_summary, verdict.winning_bypass_sequence, verdict.attempt_id))
 
         return ValidationReport(self.bundle.engagement_id, self.bundle.target_id, round_,
                                 tuple(await asyncio.gather(*(one(finding) for finding in findings))))

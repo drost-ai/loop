@@ -260,11 +260,13 @@ class Team:
 
     def __init__(self, *, open_session: OpenSession, bench: Workbench, project: Project, matcher: Matcher,
                  trace: EngagementTrace, board_path: Path, shape: Shape | None = None, preview: Preview | None = None,
-                 desired_mode: str = "enforce", duration_seconds: int = 3600, synthesizer_mode: str = "tess-core-team") -> None:
+                 desired_mode: str = "enforce", duration_seconds: int = 3600, synthesizer_mode: str = "tess-core-team",
+                 allow_site_wide_patches: bool = False) -> None:
         self.open_session, self.bench, self.project, self.matcher, self.trace = open_session, bench, project, matcher, trace
         self.bundle: FindingsBundle = project.bundle
         self.places, self.shape, self.preview = project.places, shape or Shape(), preview
         self.desired_mode, self.duration_seconds, self.synthesizer_mode = desired_mode, duration_seconds, synthesizer_mode
+        self.allow_site_wide_patches = allow_site_wide_patches
         self.findings = [proof.finding_id for proof in self.bundle.findings]
         self.reader_count = project.readers
         self.board_path = board_path
@@ -336,6 +338,16 @@ class Team:
         await self.close_readers()
         self.whiteboard = Whiteboard(self.board_path, self.board)
         return self.board
+
+    def reload_board(self) -> bool:
+        """Reload a previously built readers' board and SQLite team board when resuming a run."""
+        board_json = self.project.text("board/board.json")
+        if not board_json:
+            return False
+        self.board = json.loads(board_json)
+        self.whiteboard = Whiteboard(self.board_path, self.board)
+        self.engineers = max(self.engineers, self.whiteboard.max_engineer_index())
+        return True
 
     async def rows(self) -> dict[int, list[dict]]:
         texts = {n: await self.file(f"{self.places.team}/rows/reader-{n}.jsonl") for n in range(1, self.reader_count + 1)}
@@ -464,7 +476,8 @@ class Team:
         return await check_output(
             self.bench, self.bundle, self.matcher, self.project.grounding.limits, places=self.places, revision=round_,
             desired_mode=self.desired_mode, duration_seconds=self.duration_seconds, synthesizer_mode=self.synthesizer_mode,
-            bypasses=self.bypasses, preview=self.preview if preview else None, taken_rule_names=self.project.taken_rule_names())
+            bypasses=self.bypasses, preview=self.preview if preview else None, taken_rule_names=self.project.taken_rule_names(),
+            allow_site_wide=self.allow_site_wide_patches)
 
     # ------------------------------------------------------------------ the engineers
 

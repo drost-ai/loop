@@ -20,7 +20,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-REQUIRED_FEATURES = ("body_base64", "conditions", "indeterminate_reason", "query_map_encoding")
+REQUIRED_FEATURES = (
+    "body_base64",
+    "body_json",
+    "body_multipart",
+    "conditions",
+    "field_negation",
+    "indeterminate_reason",
+    "query_map_encoding",
+)
 DEFAULT_MAX_INSPECT_BYTES = 65536  # Sentry's default for a target's body inspection
 
 

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .adversarial_client import AdversarialLoopClient
 from .applier import ApplierConfig, LoopApplier
+from .checkpoint import RunCheckpoint
 from .contracts import FORMAT_FINDINGS_BUNDLE, ExploitProof, FindingsBundle
 from .envelope import (
     LoopPrivateIdentity,
@@ -65,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--remote-attempt-dir", help="Extract machine-readable findings from an existing attempt on Adversarial VPS")
     src.add_argument("--sealed-envelope", help="Path to a sealed findings-bundle envelope file")
     src.add_argument("--findings-json", help="Path to a local findings-bundle.json or findings.jsonl file")
+    src.add_argument("--resume", help="Resume an interrupted engagement run by its loop_run_id (e.g. lr_...)")
 
     args = parser.parse_args(argv)
 
@@ -201,6 +203,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         effort=str(cfg.get("effort", "high")),
         desired_mode=str(cfg.get("desired_mode", "enforce")),
         duration_seconds=int(cfg.get("duration_seconds", 3600)),
+        allow_site_wide_patches=bool(cfg.get("allow_site_wide_patches", False)),
         shape=shape,
     )
     max_inspect = int(cfg.get("sentry_max_inspect_bytes", DEFAULT_MAX_INSPECT_BYTES))
@@ -229,8 +232,15 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         sentry_max_inspect_bytes=max_inspect,
     )
 
-    # Load or obtain FindingsBundle
-    if args.discover:
+    # Load or obtain FindingsBundle (or load checkpoint when --resume is given)
+    runs_dir = synth_settings.state_dir / "runs"
+    resume_run_id: str | None = None
+    bundle: FindingsBundle | None = None
+    if args.resume:
+        resume_run_id = str(args.resume).strip()
+        loaded_ckpt = RunCheckpoint.load(runs_dir, resume_run_id)
+        bundle = loaded_ckpt.bundle
+    elif args.discover:
         if adv_client is None:
             raise RuntimeError("adversarial_server_url and Loop identities are required for --discover")
         discovery_seconds = int(
@@ -297,8 +307,9 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             cfg=applier_cfg,
             adversarial_client=adv_client,
             receipts_dir=synth_settings.state_dir / "receipts",
+            runs_dir=runs_dir,
         )
-        receipts = await applier.process_findings_bundle(bundle)
+        receipts = await applier.process_findings_bundle(bundle, resume_run_id=resume_run_id)
     finally:
         await engine.stop()
 

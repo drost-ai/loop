@@ -45,11 +45,52 @@ from ..contracts import (
 from ..matcher import Matcher, MatchReport, SampleResult
 from ..sentry_client import SentryError
 from ..workbench import FileRefused, Workbench
-from .project import Limits, Places, proof_samples, restored, sequence_samples
+from .project import Limits, Places, proof_samples, restored, sequence_samples, with_binary_multipart
 
 MAX_DEFENSES = 64  # defence files one output folder may hold
 MAX_FILE = 262_144  # bytes of one defence file
 Preview = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+
+STANDARD_REQUEST_HEADERS = frozenset({
+    "accept",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "authorization",
+    "cache-control",
+    "connection",
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "cookie",
+    "date",
+    "dnt",
+    "expect",
+    "forwarded",
+    "host",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "origin",
+    "pragma",
+    "proxy-authorization",
+    "range",
+    "referer",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "via",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "x-requested-with",
+})
 
 
 @dataclass
@@ -124,21 +165,49 @@ class OutputCheck:
         return "\n".join(lines)
 
 
-def unscoped(predicate: dict[str, Any]) -> str:
+def _is_specific_exploit_header_guard(predicate: dict[str, Any]) -> bool:
+    """Whether an unscoped/site-wide predicate safely targets only a specific non-standard exploit
+    header (such as `x-middleware-subrequest` or `x-original-url`) with no query or body clause."""
+    if predicate.get("query") or predicate.get("body"):
+        return False
+    headers = predicate.get("headers")
+    if not isinstance(headers, list) or not headers:
+        return False
+    has_nonstandard_positive = False
+    for cond in headers:
+        if not isinstance(cond, dict):
+            return False
+        name = str(cond.get("name") or "").strip().lower()
+        op = str(cond.get("op") or "").strip()
+        if not name:
+            return False
+        if op in ("present", "equals", "contains", "regex") and name not in STANDARD_REQUEST_HEADERS and not name.startswith("sec-"):
+            has_nonstandard_positive = True
+    return has_nonstandard_positive
+
+
+def unscoped(predicate: dict[str, Any], *, allow_site_wide: bool = False) -> str:
     """Why a virtual patch is not scoped to a route: "" when it is.
 
     A patch is installed for the route its findings are on. A deny with no route clause, or for
     everything under `/`, would act on the whole site, and the requests it is tested against
-    stand only for the routes the findings are on."""
+    stand only for the routes the findings are on — except when `allow_site_wide` is set or the
+    predicate blocks only a specific non-standard exploit header across the site."""
+    if allow_site_wide:
+        return ""
     route = predicate.get("route")
     if not isinstance(route, dict) or not route:
+        if _is_specific_exploit_header_guard(predicate):
+            return ""
         return ("virtual_patch.predicate names no route. A patch is installed for the route its findings are on, never for the "
-                "whole site: give it `route`. A flaw that every route exposes gets a detection rule, and the operator decides "
-                "about a site-wide block.")
+                "whole site: give it `route` (only a specific non-standard exploit-header guard may omit `route`). A flaw that "
+                "every route exposes otherwise gets a detection rule, and the operator decides about a site-wide block.")
     path = route.get("path")
     if isinstance(path, dict) and path.get("op") == "prefix" and str(path.get("value") or "").strip() in ("", "/"):
+        if _is_specific_exploit_header_guard(predicate):
+            return ""
         return ("virtual_patch.predicate has the prefix `/`, which is the whole site. A patch is installed for the route its "
-                "findings are on: name that route.")
+                "findings are on: name that route (unless guarding only a specific non-standard exploit header).")
     return ""
 
 
@@ -165,6 +234,7 @@ async def check_output(
     bypasses: dict[str, list[tuple[HTTPExchange, ...]]] | None = None,
     preview: Preview | None = None,
     taken_rule_names: set[str] | None = None,
+    allow_site_wide: bool = False,
 ) -> OutputCheck:
     """Check the output folder as it stands. `bypasses` are, for each finding, the request
     sequences that got past its defence in earlier rounds: a defence must stop those too."""
@@ -193,6 +263,9 @@ async def check_output(
         # UTF-8. A patch that denies whatever it cannot decide would deny that upload.
         benign += [control.with_lost_bytes_restored().sample(f"benign-bytes:{proof.finding_id}:{at}")
                    for at, control in enumerate(proof.benign_controls) if control.body_is_lossy()]
+        benign += [sib.sample(f"benign-multipart-bytes:{proof.finding_id}:{at}")
+                   for at, control in enumerate(proof.benign_controls)
+                   if (sib := control.with_binary_multipart_sibling()) is not None]
 
     for name in sorted(names):
         check = DefenseCheck(name=name, path=f"{folder}/{name}.json")
@@ -215,7 +288,7 @@ async def check_output(
             continue
         if check.spec.name != name:
             check.problems.append(f"`defense` is {check.spec.name!r}: it must be the file's name, {name!r}")
-        await judge(check, bundle, matcher, limits, benign, bypasses or {})
+        await judge(check, bundle, matcher, limits, benign, bypasses or {}, allow_site_wide=allow_site_wide)
         if check.ok and check.spec.virtual_patch is not None and preview is not None:
             await previewed(check, preview)
 
@@ -240,7 +313,7 @@ async def check_output(
 
 
 async def judge(check: DefenseCheck, bundle: FindingsBundle, matcher: Matcher, limits: Limits, benign: list[dict[str, Any]],
-                bypasses: dict[str, list[tuple[HTTPExchange, ...]]]) -> None:
+                bypasses: dict[str, list[tuple[HTTPExchange, ...]]], *, allow_site_wide: bool = False) -> None:
     """Put a defence's predicates to Sentry's matcher, over the requests of the findings it covers."""
     spec = check.spec
     # The request sequences each predicate must stop: for every covered finding its exploit
@@ -257,10 +330,16 @@ async def judge(check: DefenseCheck, bundle: FindingsBundle, matcher: Matcher, l
             check.notes.append(f"{finding}'s proof carries a request body as text that had lost bytes (U+FFFD). The attack's exact bytes "
                                "were never seen: the predicates were tested against that text, and against the same body with the "
                                "lost bytes put back as non-text bytes.")
+        if (mp_bin := with_binary_multipart(proof.exploit_sequence)) is not None:
+            sequences.append((finding, "exploit sequence with a binary multipart file part",
+                              sequence_samples("exploit-multipart-bytes", finding, mp_bin)))
         for at, sequence in enumerate(bypasses.get(finding, []), 1):
             sequences.append((finding, f"bypass sequence {at}", sequence_samples(f"bypass{at}", finding, sequence)))
             if (whole := restored(sequence)) is not None:
                 sequences.append((finding, f"bypass sequence {at} {lost}", sequence_samples(f"bypass{at}-bytes", finding, whole)))
+            if (mp_bin := with_binary_multipart(sequence)) is not None:
+                sequences.append((finding, f"bypass sequence {at} with a binary multipart file part",
+                                  sequence_samples(f"bypass{at}-multipart-bytes", finding, mp_bin)))
     attack = [sample for _finding, _what, samples in sequences for sample in samples]
 
     async def put(which: str, predicate: dict[str, Any], samples: list[dict[str, Any]]) -> MatchReport | None:
@@ -271,7 +350,7 @@ async def judge(check: DefenseCheck, bundle: FindingsBundle, matcher: Matcher, l
         if limits.max_predicate_conditions is not None and report.conditions > limits.max_predicate_conditions:
             check.problems.append(f"{which} has {report.conditions} clauses; the grant allows {limits.max_predicate_conditions}. "
                                   "Methods, the route, the source and a body pattern count one each; every header condition, "
-                                  "query condition and body literal counts one.")
+                                  "query condition, body literal, body multipart condition and body json condition counts one.")
         body = predicate.get("body")
         if isinstance(body, dict) and limits.max_body_inspect_bytes is not None:
             wanted = body.get("max_inspect_bytes")
@@ -305,7 +384,7 @@ async def judge(check: DefenseCheck, bundle: FindingsBundle, matcher: Matcher, l
 
     matched_benign = 0
     if spec.virtual_patch is not None:
-        if whole_site := unscoped(spec.virtual_patch.predicate):
+        if whole_site := unscoped(spec.virtual_patch.predicate, allow_site_wide=allow_site_wide):
             check.problems.append(whole_site)
         patch = await put("virtual_patch.predicate", spec.virtual_patch.predicate, attack + benign)
         if patch is not None:

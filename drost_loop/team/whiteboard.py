@@ -84,6 +84,13 @@ class Whiteboard:
         rows = self.db.execute("select n, at, round, who, kind, groups, area, body from entries order by n")
         return [dict(zip(("n", "at", "round", "who", "kind", "groups", "area", "body"), row, strict=True)) for row in rows]
 
+    def max_engineer_index(self) -> int:
+        highest = 0
+        for (who,) in self.db.execute("select distinct who from entries"):
+            if isinstance(who, str) and who.startswith("E") and who[1:].isdigit():
+                highest = max(highest, int(who[1:]))
+        return highest
+
     def show(self) -> str:
         """The whole board, as an engineer reads it."""
         entries = self.entries()

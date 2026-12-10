@@ -46,9 +46,11 @@ RUN groupadd --gid 10001 drostloop \
 COPY LICENSE NOTICE LICENSING.md /usr/share/licenses/drost-loop/
 COPY --from=python-build /opt/drost-loop /opt/drost-loop
 COPY --from=sentry-match-build /out/sentry-match /usr/local/bin/sentry-match
-# Loop refuses a sentry-match that cannot read exact request bytes. Fail the build, not the first run.
+# Loop refuses a sentry-match that cannot read exact request bytes or structured v2 predicates.
 RUN chmod 0755 /usr/local/bin/sentry-match \
-    && /usr/local/bin/sentry-match -features | grep -q '"body_base64"'
+    && /usr/local/bin/sentry-match -features | grep -q '"body_base64"' \
+    && /usr/local/bin/sentry-match -features | grep -q '"body_multipart"' \
+    && /usr/local/bin/sentry-match -features | grep -q '"field_negation"'
 COPY providers.yaml /etc/drost-loop/providers.yaml
 
 ENV PATH=/opt/drost-loop/bin:/usr/local/bin:/usr/bin:/bin \
