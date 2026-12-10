@@ -47,6 +47,108 @@ log = logging.getLogger("drost_loop.synthesizer")
 
 _SHELL_RESULT_LIMIT = 30_000
 
+_FIELD_CONDITION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["name", "op"],
+    "properties": {
+        "name": {"type": "string"},
+        "op": {"type": "string", "enum": ["present", "equals", "contains", "regex"]},
+        "value": {"type": "string"},
+        "value_handle": {"type": "string"},
+        "ascii_case_insensitive": {"type": "boolean"},
+    },
+}
+
+_REQUEST_PREDICATE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "methods": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "route": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "route_id": {"type": "string"},
+                "path_handle": {"type": "string"},
+                "path": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["op", "value"],
+                    "properties": {
+                        "op": {"type": "string", "enum": ["exact", "prefix"]},
+                        "value": {"type": "string"},
+                    },
+                },
+            },
+        },
+        "query": {"type": "array", "items": _FIELD_CONDITION_SCHEMA},
+        "headers": {"type": "array", "items": _FIELD_CONDITION_SCHEMA},
+        "source": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["cidrs"],
+            "properties": {
+                "cidrs": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+        "body": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["representation", "max_inspect_bytes"],
+            "properties": {
+                "representation": {"type": "string", "enum": ["payload_bytes.v1"]},
+                "max_inspect_bytes": {"type": "integer"},
+                "pattern": {"type": "string"},
+                "pattern_case_insensitive": {"type": "boolean"},
+                "on_indeterminate": {"type": "string", "enum": ["pass", "deny"]},
+                "literals": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "text": {"type": "string"},
+                            "base64": {"type": "string"},
+                            "fragment_handle": {"type": "string"},
+                            "ascii_case_insensitive": {"type": "boolean"},
+                        },
+                    },
+                },
+            },
+        },
+    },
+}
+
+_VIRTUAL_PATCH_SCHEMA: dict[str, Any] = {
+    "type": ["object", "null"],
+    "additionalProperties": False,
+    "properties": {
+        "predicate": _REQUEST_PREDICATE_SCHEMA,
+        "predicate_file": {
+            "type": "string",
+            "description": "Optional relative path in the case folder (e.g. 'work/vp_pred.json') instead of inline `predicate`.",
+        },
+        "reason": {"type": "string"},
+    },
+}
+
+
+def _normalize_predicate_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize common field-condition aliases cleanly without mutating caller dicts."""
+    out = json.loads(json.dumps(raw))
+    for section in ("query", "headers"):
+        items = out.get(section)
+        if isinstance(items, list):
+            for cond in items:
+                if isinstance(cond, dict) and "case_insensitive" in cond:
+                    val = cond.pop("case_insensitive")
+                    cond.setdefault("ascii_case_insensitive", bool(val))
+    return out
+
 
 @dataclass(frozen=True)
 class SynthesizerSettings:
@@ -289,14 +391,18 @@ class FindingSynthesisSession:
             ),
             make_tool(
                 "PreviewDefense",
-                "Run Sentry Platform's mechanical Impact Preview (`POST /v1/actions/preview`) on a candidate virtual-patch `RequestPredicate` to verify compilation, protected-route safety, and benign blast radius.",
+                "Run Sentry Platform's mechanical Impact Preview (`POST /v1/actions/preview`) on a candidate virtual-patch `RequestPredicate` to verify compilation, protected-route safety, and benign blast radius. Pass either `predicate` inline or `predicate_file` (relative path under your case directory, e.g. `work/vp_pred.json`).",
                 {
                     "predicate": {
-                        "type": "object",
+                        **_REQUEST_PREDICATE_SCHEMA,
                         "description": "Candidate Sentry RequestPredicate object.",
-                    }
+                    },
+                    "predicate_file": {
+                        "type": "string",
+                        "description": "Optional relative path inside the case directory (e.g. 'work/vp_pred.json') containing the JSON RequestPredicate.",
+                    },
                 },
-                ["predicate"],
+                [],
                 self._tool_preview_defense,
             ),
             make_tool(
@@ -309,7 +415,7 @@ class FindingSynthesisSession:
                     },
                     "detection_rule": {
                         "type": "object",
-                        "required": ["rule_name", "severity", "detection_class", "predicate", "reason"],
+                        "required": ["rule_name", "severity", "detection_class", "reason"],
                         "additionalProperties": False,
                         "properties": {
                             "rule_name": {
@@ -324,13 +430,17 @@ class FindingSynthesisSession:
                                 "type": "string",
                                 "enum": ["reconnaissance", "attempt", "consequence"],
                             },
-                            "predicate": {"type": "object"},
+                            "predicate": _REQUEST_PREDICATE_SCHEMA,
+                            "predicate_file": {
+                                "type": "string",
+                                "description": "Optional relative path inside the case directory (e.g. 'work/det_pred.json') instead of inline `predicate`.",
+                            },
                             "reason": {"type": "string"},
                         },
                     },
                     "virtual_patch": {
-                        "type": ["object", "null"],
-                        "description": "Required object `{predicate, reason}` for edge_patchable/structural_guard; MUST be null for detect_only_logic.",
+                        **_VIRTUAL_PATCH_SCHEMA,
+                        "description": "Required object `{predicate (or predicate_file), reason}` for edge_patchable/structural_guard; MUST be null for detect_only_logic.",
                     },
                     "rationale": {
                         "type": "string",
@@ -407,10 +517,24 @@ class FindingSynthesisSession:
         )
         return snap
 
+    def _load_case_predicate(self, inline_pred: Any, pred_file: Any, label: str) -> dict[str, Any]:
+        if isinstance(inline_pred, dict) and inline_pred:
+            return _normalize_predicate_dict(inline_pred)
+        if isinstance(pred_file, str) and pred_file.strip():
+            target = (self.case_dir / pred_file.strip()).resolve()
+            if not str(target).startswith(str(self.case_dir.resolve()) + os.sep):
+                raise ValueError(f"{label}_file must resolve inside the finding case directory")
+            if not target.is_file():
+                raise ValueError(f"{label}_file not found: {pred_file}")
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded:
+                return _normalize_predicate_dict(loaded)
+        raise ValueError(f"{label} must be a non-empty RequestPredicate object (or valid {label}_file)")
+
     async def _tool_preview_defense(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        predicate = arguments.get("predicate")
-        if not isinstance(predicate, dict) or not predicate:
-            raise ValueError("predicate must be a non-empty RequestPredicate object")
+        predicate = self._load_case_predicate(
+            arguments.get("predicate"), arguments.get("predicate_file"), "predicate"
+        )
         preview = await asyncio.to_thread(
             self.sentry.preview_action,
             {
@@ -427,11 +551,14 @@ class FindingSynthesisSession:
         dr_raw = arguments["detection_rule"]
         vp_raw = arguments.get("virtual_patch")
 
+        det_pred = self._load_case_predicate(
+            dr_raw.get("predicate"), dr_raw.get("predicate_file"), "detection_rule.predicate"
+        )
         det = DetectionSpec(
             rule_name=str(dr_raw["rule_name"]).strip(),
             severity=str(dr_raw["severity"]).strip().lower(),
             detection_class=str(dr_raw["detection_class"]).strip().lower(),
-            predicate=dict(dr_raw["predicate"]),
+            predicate=det_pred,
             reason=str(dr_raw["reason"]).strip(),
         )
         vp: VirtualPatchSpec | None = None
@@ -443,10 +570,10 @@ class FindingSynthesisSession:
                 raise ValueError(
                     f"virtual_patch must be an object with `predicate` and `reason` for {pclass}"
                 )
-            vp_pred = vp_raw.get("predicate")
+            vp_pred = self._load_case_predicate(
+                vp_raw.get("predicate"), vp_raw.get("predicate_file"), "virtual_patch.predicate"
+            )
             vp_reason = str(vp_raw.get("reason") or det.reason).strip()
-            if not isinstance(vp_pred, dict) or not vp_pred:
-                raise ValueError("virtual_patch.predicate must be a non-empty RequestPredicate object")
             vp = VirtualPatchSpec(
                 predicate=vp_pred,
                 desired_mode=self.settings.desired_mode,
