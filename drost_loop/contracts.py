@@ -22,7 +22,7 @@ import hashlib
 import json
 import re
 import urllib.parse
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -140,6 +140,21 @@ class HTTPExchange:
             return base64.b64decode(self.body_base64, validate=True)
         return self.body.encode("utf-8")
 
+    def body_is_lossy(self) -> bool:
+        """Whether the body came as text that had already lost bytes. U+FFFD is the mark a decoder
+        leaves where bytes were not text; a body that holds it, with no exact bytes beside it, is
+        a rendering of a binary body, and what was on the wire is not known."""
+        return not self.body_base64 and "\ufffd" in self.body
+
+    def with_lost_bytes_restored(self) -> "HTTPExchange":
+        """The exchange with every U+FFFD of its text body put back as a byte that is not text.
+
+        The bytes that were lost cannot be known. That they were not valid UTF-8 can, and that
+        is what decides how a gateway's matcher treats the body: this is the body as it was on
+        the wire in that one respect."""
+        raw = self.body.encode("utf-8").replace("\ufffd".encode("utf-8"), b"\xff")
+        return replace(self, body="", body_base64=base64.b64encode(raw).decode("ascii"))
+
     def wire_query(self) -> str:
         """The query string as it goes on the wire: `raw_query` as given, or the `query` map form-encoded."""
         if self.raw_query:
@@ -250,6 +265,11 @@ class ExploitProof:
             ex.validate()
         for ex in self.benign_controls:
             ex.validate()
+
+    def lossy_bodies(self) -> list[str]:
+        """The requests of this proof whose bodies came as text that had lost bytes, by where they are."""
+        return [f"{kind}[{at}]" for kind, exchanges in (("exploit_sequence", self.exploit_sequence), ("benign_controls", self.benign_controls))
+                for at, exchange in enumerate(exchanges) if exchange.body_is_lossy()]
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -702,6 +702,10 @@ class LoopApplier:
                                               "No defence is installed for this finding.") + stopped, **common)
 
         spec, notes = inst.spec, list(inst.notes)
+        if lost := proof.lossy_bodies():
+            notes.append("This finding's proof carries a request body as text that had already lost bytes (" + ", ".join(lost) + "): "
+                         "the attack's exact bytes were never seen. The defence was tested against that text and against the same "
+                         "body with non-text bytes put back, and the text is what was replayed through the gateway.")
         live = inst.live.get(finding, LiveCheck())
         last = validated[-1] if validated else None
         if inst.state == ENFORCED:

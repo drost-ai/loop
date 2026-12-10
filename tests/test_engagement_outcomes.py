@@ -15,7 +15,7 @@ import pytest
 from drost_loop.contracts import BypassVerdict, ExploitProof, FindingsBundle
 from drost_loop.team.pipeline import ENGINEER_FINISH, fill
 
-from .helpers import Program, StandIn, shop_bundle
+from .helpers import Program, StandIn, as_text, shop_bundle
 from .test_engagement import (
     COMMENT_SPLIT,
     INVOICES,
@@ -268,6 +268,18 @@ def test_the_last_engineer_can_put_right_what_the_check_refuses(tmp_path: Path, 
     assert len(run.seen["sent_back"]) == 1 and run.receipts["F-003"].final_state == "enforced_verified"
     # The upload's own bytes came back 403 from the gateway, and the legitimate upload went through.
     assert ("POST", "/api/upload", 403) in standin.requests and standin.requests.count(("POST", "/api/upload", 200)) >= 2
+
+
+def test_a_proof_that_lost_its_bytes_is_said_to_have_on_its_receipt(tmp_path: Path, sentry_match_bin: str) -> None:
+    seeing = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_LITERAL, UPLOAD_LITERAL)
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(as_text(shop_bundle(standin.url), "F-003"), "F-003")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
+                             programs=small_team(("F-003",), {"defenses/sqli_upload_caption.json": seeing}),
+                             verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
+    receipt = run.receipts["F-003"]
+    assert receipt.final_state == "enforced_verified" and "the attack's exact bytes were never seen" in receipt.notes
+    assert "exploit_sequence[0], benign_controls[0]" in receipt.notes and "Request bodies that lost their bytes" in run.programs["E1"].prompts[0]
 
 
 def test_a_model_that_never_answers_stops_the_engagement_with_nothing_installed(tmp_path: Path, sentry_match_bin: str) -> None:

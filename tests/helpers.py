@@ -123,6 +123,19 @@ def shop_bundle(base_url: str) -> FindingsBundle:
         ))
 
 
+def as_text(bundle: FindingsBundle, finding_id: str) -> FindingsBundle:
+    """The bundle as an emitter that knows nothing of `body_base64` sends it: that finding's request
+    bodies decoded as text, with U+FFFD wherever their bytes were not text, and no exact bytes."""
+    import dataclasses
+
+    def lossy(exchange: HTTPExchange) -> HTTPExchange:
+        return dataclasses.replace(exchange, body=exchange.body_bytes().decode("utf-8", errors="replace"), body_base64="")
+
+    return dataclasses.replace(bundle, findings=tuple(
+        dataclasses.replace(found, exploit_sequence=tuple(map(lossy, found.exploit_sequence)), benign_controls=tuple(map(lossy, found.benign_controls)))
+        if found.finding_id == finding_id else found for found in bundle.findings))
+
+
 # ---------------------------------------------------------------------------- the stand-in
 
 

@@ -114,6 +114,8 @@ A revision changes only what the validation calls for. Loop compares the output 
 
 And of the set: every finding is covered by a defence that passes, or is listed in `unaddressed.json`.
 
+A request body that arrived as text with U+FFFD in it, and no exact bytes, was binary on the wire and lost its bytes on the way: an emitter that does not send `body_base64` produces these. The text is valid UTF-8 and the real body was not, which is exactly what a body pattern cannot see. So such a request is tested twice: as the text that arrived, and with every U+FFFD put back as a byte that is not text. A patch must stop the exploit in both forms and spare the benign control in both. The brief tells the team which requests these are, and the finding's receipt says that the attack's exact bytes were never seen.
+
 It fails closed. `sentry-match` must be present, must answer, and must report that it reads exact request bytes (`sentry-match -features`); otherwise the run stops before any model is asked anything. Requests are given to it with their bodies as bytes, so a binary upload is matched as the gateway would see it. Its report says, for each request, the matcher's outcome and why a clause could not be decided (`body:invalid_utf8`, `body:over_budget`, `query:...`).
 
 What it proves is bounded. It tests a defence against the requests in the bundle. It does not show that a patch stops every variant of the attack, or spares every legitimate request the application receives. In `hit_only` mode Sentry has no traffic baseline to say what share of real traffic a patch touches, so the bundle's benign controls, the operator's labelled samples and the protected scope are all that stand for legitimate use.

@@ -53,6 +53,21 @@ def test_exact_bytes_survive_a_round_trip_and_are_the_body() -> None:
         HTTPExchange.from_dict({"method": "POST", "path": "/x", "body_base64": "not base64!"})
 
 
+def test_a_body_that_came_as_text_with_its_bytes_lost_is_known_for_what_it_is() -> None:
+    raw = binary_multipart("hello")
+    rendered = HTTPExchange(method="POST", path="/api/upload", body=raw.decode("utf-8", errors="replace"))
+    assert rendered.body_is_lossy() and rendered.body_bytes().decode("utf-8")  # the rendering is valid UTF-8; the body was not
+    restored = rendered.with_lost_bytes_restored()
+    assert not restored.body_is_lossy() and b"hello" in restored.body_bytes() and b"\xff" in restored.body_bytes()
+    with pytest.raises(UnicodeDecodeError):
+        restored.body_bytes().decode("utf-8")
+    # Exact bytes, or plain text, have lost nothing.
+    assert not upload("hello").body_is_lossy() and not HTTPExchange(method="POST", path="/x", body="plain text").body_is_lossy()
+    proof = ExploitProof(finding_id="F-9", target_id="t", base_url="http://x", title="t", vuln_class="c", cwe="", severity="high",
+                         exploit_sequence=(HTTPExchange(method="GET", path="/login"), rendered), benign_controls=(rendered,), impact_summary="i")
+    assert proof.lossy_bodies() == ["exploit_sequence[1]", "benign_controls[0]"]
+
+
 def test_placeholder_credentials_are_never_sent() -> None:
     ex = HTTPExchange(method="GET", path="/api/me", content_type="application/json",
                       headers={"Cookie": "session=<PARAMETERIZED_COOKIE>", "Authorization": "<REDACTED_TOKEN>", "X-Trace": "1"})

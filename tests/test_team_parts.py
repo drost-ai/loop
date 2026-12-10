@@ -16,7 +16,7 @@ from drost_loop.team.project import Grounding, Limits, Places, Project
 from drost_loop.team.whiteboard import Refused, Whiteboard
 from drost_loop.workbench import Workbench
 
-from .helpers import shop_bundle
+from .helpers import as_text, shop_bundle
 
 FINDINGS = ["F-001", "F-002", "F-003", "F-004"]
 
@@ -353,6 +353,36 @@ def test_the_check_refuses_what_must_not_be_installed(tmp_path: Path, sentry_mat
     assert "F-004 is listed in unaddressed.json" in " | ".join(both.problems) and both.without_outcome() == ["F-001", "F-002"]
     empty = checked(project, matcher, {})
     assert not empty.ok and "There is no defence file in the output folder." in empty.report() and empty.without_outcome() == FINDINGS
+
+
+def test_a_body_whose_bytes_were_lost_is_tested_as_it_was_on_the_wire(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The upload's proof arrives as text, its binary part already replaced by U+FFFD. That text is
+    valid UTF-8, so a body pattern matches it; the real upload was not, and the pattern is blind to it."""
+    project = Project(tmp_path / "cases", as_text(shop_bundle("http://127.0.0.1:1"), "F-003"), Grounding(limits=Limits()), readers=2)
+    project.stage()
+    matcher = SentryMatcher(sentry_match_bin)
+    brief = project.text("task.md")
+    assert "## Request bodies that lost their bytes" in brief and "`F-003` exploit_sequence[0]; `F-003` benign_controls[0]" in brief
+    samples = [json.loads(line) for line in project.text("findings/F-003/requests.jsonl").splitlines()]
+    assert [sample["label"] for sample in samples] == ["exploit:F-003:0", "exploit-bytes:F-003:0", "benign:F-003:0", "benign-bytes:F-003:0"]
+    assert "Request bodies that lost their bytes" not in staged(tmp_path / "whole").text("task.md")  # said only where it is so
+
+    def one(patch: dict):
+        return checked(project, matcher, {"defenses/sqli_upload_caption.json": defence_file(
+            "sqli_upload_caption", ["F-003"], patch=patch, detection=body(literals=[{"text": "pg_sleep"}], on_indeterminate="pass"))}).defenses[0]
+
+    # A pattern matches the text that arrived, and would have passed. Against the body as it was on the wire it decides nothing.
+    blind = one(body(pattern="pg_sleep", on_indeterminate="pass"))
+    said = " | ".join(blind.problems)
+    assert not blind.ok and "matches no request of F-003's exploit sequence with the bytes its text body had lost put back" in said
+    assert "exploit-bytes:F-003:0: no_match (body:invalid_utf8)" in said and "F-003's exploit sequence:" not in said
+    # Denying whatever cannot be decided stops the attack, and every legitimate upload with it.
+    closed = one(body(pattern="pg_sleep", on_indeterminate="deny"))
+    assert not closed.ok and "would deny 1 benign control(s)" in closed.problems[0] and "benign-bytes:F-003:0" in closed.problems[0]
+    # A literal is compared with bytes: it stops the attack in both forms and spares the legitimate upload in both.
+    seeing = one(body(literals=[{"text": "pg_sleep"}], on_indeterminate="pass"))
+    assert seeing.ok and seeing.matched == {"F-003": [0]} and seeing.offline["F-003"].benign_controls == 5
+    assert any("had lost bytes (U+FFFD)" in note and "never seen" in note for note in seeing.notes)
 
 
 def test_the_check_holds_a_revised_defence_to_what_got_past_it_and_to_sentrys_preview(tmp_path: Path, sentry_match_bin: str) -> None:

@@ -45,7 +45,7 @@ from ..contracts import (
 from ..matcher import Matcher, MatchReport, SampleResult
 from ..sentry_client import SentryError
 from ..workbench import FileRefused, Workbench
-from .project import Limits, Places, proof_samples, sequence_samples
+from .project import Limits, Places, proof_samples, restored, sequence_samples
 
 MAX_DEFENSES = 64  # defence files one output folder may hold
 MAX_FILE = 262_144  # bytes of one defence file
@@ -189,6 +189,10 @@ async def check_output(
     benign: list[dict[str, Any]] = []  # the benign controls of every finding
     for proof in bundle.findings:
         benign += proof_samples(proof)[1]
+        # A control whose body had lost its bytes is also tried as it was on the wire: not valid
+        # UTF-8. A patch that denies whatever it cannot decide would deny that upload.
+        benign += [control.with_lost_bytes_restored().sample(f"benign-bytes:{proof.finding_id}:{at}")
+                   for at, control in enumerate(proof.benign_controls) if control.body_is_lossy()]
 
     for name in sorted(names):
         check = DefenseCheck(name=name, path=f"{folder}/{name}.json")
@@ -242,10 +246,21 @@ async def judge(check: DefenseCheck, bundle: FindingsBundle, matcher: Matcher, l
     # The request sequences each predicate must stop: for every covered finding its exploit
     # sequence, and every sequence that got past this finding's defence before.
     sequences: list[tuple[str, str, list[dict[str, Any]]]] = []  # (finding, what it is, its requests)
+    lost = "with the bytes its text body had lost put back as non-text bytes"
     for finding in spec.finding_ids:
-        sequences.append((finding, "exploit sequence", proof_samples(bundle.finding(finding))[0]))
+        proof = bundle.finding(finding)
+        sequences.append((finding, "exploit sequence", proof_samples(proof)[0]))
+        # A body that came as text with U+FFFD in it was binary on the wire. The predicate must
+        # stop the request as it was there, not only its rendering as text.
+        if (whole := restored(proof.exploit_sequence)) is not None:
+            sequences.append((finding, f"exploit sequence {lost}", sequence_samples("exploit-bytes", finding, whole)))
+            check.notes.append(f"{finding}'s proof carries a request body as text that had lost bytes (U+FFFD). The attack's exact bytes "
+                               "were never seen: the predicates were tested against that text, and against the same body with the "
+                               "lost bytes put back as non-text bytes.")
         for at, sequence in enumerate(bypasses.get(finding, []), 1):
             sequences.append((finding, f"bypass sequence {at}", sequence_samples(f"bypass{at}", finding, sequence)))
+            if (whole := restored(sequence)) is not None:
+                sequences.append((finding, f"bypass sequence {at} {lost}", sequence_samples(f"bypass{at}-bytes", finding, whole)))
     attack = [sample for _finding, _what, samples in sequences for sample in samples]
 
     async def put(which: str, predicate: dict[str, Any], samples: list[dict[str, Any]]) -> MatchReport | None:
