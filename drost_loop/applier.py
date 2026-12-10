@@ -528,6 +528,12 @@ class LoopApplier:
         tail = f" [defence {spec.name} covers: {', '.join(spec.finding_ids)}]"
         return (reason[: max(0, 1024 - len(tail))] + tail)[:1024]
 
+    def _external_findings(self, spec: DefenseSpec) -> list[dict[str, str]]:
+        return [
+            {"external_finding_id": fid, "proof_digest": spec.proof_digests[fid]}
+            for fid in spec.finding_ids
+        ]
+
     def _create_detection_rule(self, spec: DefenseSpec) -> dict[str, Any]:
         primary = spec.primary_finding_id
         return self.sentry.create_detection_rule(
@@ -539,6 +545,7 @@ class LoopApplier:
                 "rule_name": spec.detection_rule.rule_name,
                 "external_finding_id": primary,
                 "proof_digest": spec.proof_digests[primary],
+                "external_findings": self._external_findings(spec),
                 "severity": spec.detection_rule.severity,
                 "class": spec.detection_rule.detection_class,
                 "predicate": spec.detection_rule.predicate,
@@ -560,13 +567,18 @@ class LoopApplier:
             "grant_id": self.cfg.grant_id,
             "grant_revision": self.cfg.grant_revision,
             "preview_id": preview_id,
-            "citations": {"external_finding_id": primary, "proof_digest": spec.proof_digests[primary]},
+            "citations": {
+                "external_finding_id": primary,
+                "proof_digest": spec.proof_digests[primary],
+                "external_findings": self._external_findings(spec),
+            },
             "reason": self._covers(spec, spec.virtual_patch.reason),
             "idempotency_key": f"{self.run_id}-{spec.defense_id}-{suffix}",
             "deny": spec.virtual_patch.predicate,
             "agent_name": AGENT_NAME,
             "agent_version": __version__,
             "external_finding_id": primary,
+            "external_finding_ids": list(spec.finding_ids),
             "loop_run_id": self.run_id,
         }
         if renews:

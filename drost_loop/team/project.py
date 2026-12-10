@@ -90,12 +90,14 @@ def collect_grounding(sentry: SentryClient, target_id: str, grant_id: str, *,
         return {
             "target": target_id,
             "active_detection_rules": [
-                {key: rule.get(key) for key in ("rule_id", "rule_name", "external_finding_id", "severity", "class", "predicate")}
+                {key: rule.get(key) for key in ("rule_id", "rule_name", "external_finding_id", "external_findings", "severity", "class", "predicate")}
                 for rule in rules
             ],
             "active_actions": [
                 {"action_id": action.get("action_id"), "mode": action.get("mode"), "state": action.get("state"),
-                 "external_finding_id": (action.get("request") or {}).get("external_finding_id"),
+                 "external_finding_id": action.get("external_finding_id") or (action.get("request") or {}).get("external_finding_id"),
+                 "external_finding_ids": action.get("external_finding_ids") or (action.get("request") or {}).get("external_finding_ids"),
+                 "external_findings": action.get("external_findings") or ((action.get("request") or {}).get("citations") or {}).get("external_findings"),
                  "deny": (action.get("request") or {}).get("deny")}
                 for action in actions
             ],

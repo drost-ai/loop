@@ -277,7 +277,7 @@ class StandIn:
         if path == "/v1/detection-rules":
             rule = {"rule_id": f"dr_{len(self.rules) + 1:026d}", "rule_name": body["rule_name"], "status": "active",
                     "severity": body["severity"], "predicate": body["predicate"], "external_finding_id": body.get("external_finding_id"),
-                    "reason": body.get("reason")}
+                    "external_findings": body.get("external_findings") or [], "reason": body.get("reason")}
             self.rules.append(rule)
             self.events.append(("rule.created", rule["rule_id"]))
             return 201, rule
@@ -301,6 +301,9 @@ class StandIn:
             # A renewal is the next revision of the renewed action's policy; any other action has a policy of its own.
             action = {"action_id": f"ac_{len(self.actions) + 1:026d}", "mode": body["mode"], "state": "applied", "request": body,
                       "renews": body.get("renews") or "",
+                      "external_finding_id": body.get("external_finding_id") or "",
+                      "external_finding_ids": body.get("external_finding_ids") or [],
+                      "external_findings": (body.get("citations") or {}).get("external_findings") or [],
                       "policy_id": renewed["policy_id"] if renewed else f"po_{len(self.actions) + 1:026d}",
                       "policy_revision": renewed["policy_revision"] + 1 if renewed else 1,
                       "verification": {"state": self.verification if body["mode"] == "enforce" else "not_applicable"}}
