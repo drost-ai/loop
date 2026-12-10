@@ -6,12 +6,18 @@ Shared byte-for-byte with the Drost Adversarial Loop controller:
 - drost.loop.bypass-verdict.v1 (BypassVerdict)
 - drost.loop.defense-spec.v1 (DefenseSpec)
 - drost.loop.verification-receipt.v1 (VerificationReceipt)
+
+An HTTP exchange may carry its body as exact bytes (`body_base64`). The field is left out when
+it is empty, so a proof that does not use it reads, writes and digests exactly as before.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import re
+import urllib.parse
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -88,12 +94,61 @@ class HTTPExchange:
     expected_status: int | None = None
     expected_body_contains: str = ""
     expected_header_contains: dict[str, str] = field(default_factory=dict)
+    # The request body as exact bytes, in standard base64. A JSON string cannot hold a binary
+    # body. When this is given it is the body, and `body` is at most a readable rendering of it.
+    body_base64: str = ""
 
     def validate(self) -> None:
         if not self.method or self.method != self.method.upper():
             raise ValueError(f"invalid HTTP method: {self.method!r}")
         if not self.path.startswith("/"):
             raise ValueError(f"path must start with '/': {self.path!r}")
+        if self.body_base64:
+            try:
+                base64.b64decode(self.body_base64, validate=True)
+            except (binascii.Error, ValueError):
+                raise ValueError("body_base64 is not standard base64") from None
+
+    def body_bytes(self) -> bytes:
+        """The request body as it goes on the wire."""
+        if self.body_base64:
+            return base64.b64decode(self.body_base64, validate=True)
+        return self.body.encode("utf-8")
+
+    def wire_query(self) -> str:
+        """The query string as it goes on the wire: `raw_query` as given, or the `query` map form-encoded."""
+        if self.raw_query:
+            return self.raw_query.lstrip("?")
+        return urllib.parse.urlencode(self.query) if self.query else ""
+
+    def wire_headers(self) -> dict[str, str]:
+        """The headers that are sent. A header whose value is a placeholder for a credential the
+        proof does not carry is left out, and the content type is given once."""
+        sent = {name: value for name, value in self.headers.items()
+                if "<PARAMETERIZED_" not in value and "<REDACTED_" not in value}
+        if self.content_type and not any(name.lower() == "content-type" for name in sent):
+            sent["Content-Type"] = self.content_type
+        return sent
+
+    def sample(self, label: str, expect_match: bool | None = None) -> dict[str, Any]:
+        """The exchange as one `sentry-match` sample: the same query, headers and body bytes that a
+        replay of it sends, so what is matched offline is what the gateway is sent."""
+        out: dict[str, Any] = {"label": label, "method": self.method, "path": self.path}
+        if query := self.wire_query():
+            out["raw_query"] = query
+        if headers := self.wire_headers():
+            out["headers"] = headers
+        if body := self.body_bytes():
+            out["body_base64"] = base64.b64encode(body).decode("ascii")
+        if expect_match is not None:
+            out["expect_match"] = expect_match
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        out = asdict(self)
+        if not self.body_base64:
+            del out["body_base64"]
+        return out
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "HTTPExchange":
@@ -105,6 +160,7 @@ class HTTPExchange:
             "headers",
             "content_type",
             "body",
+            "body_base64",
             "expected_status",
             "expected_body_contains",
             "expected_header_contains",
@@ -118,6 +174,7 @@ class HTTPExchange:
             headers={str(k): str(v) for k, v in (raw.get("headers") or {}).items()},
             content_type=str(raw.get("content_type") or ""),
             body=str(raw.get("body") or ""),
+            body_base64=str(raw.get("body_base64") or ""),
             expected_status=int(raw["expected_status"]) if raw.get("expected_status") is not None else None,
             expected_body_contains=str(raw.get("expected_body_contains") or ""),
             expected_header_contains={str(k): str(v) for k, v in (raw.get("expected_header_contains") or {}).items()},
@@ -181,8 +238,8 @@ class ExploitProof:
             "severity": self.severity,
             "root_cause_notes": self.root_cause_notes,
             "payload_carriers": [asdict(c) for c in self.payload_carriers],
-            "exploit_sequence": [asdict(ex) for ex in self.exploit_sequence],
-            "benign_controls": [asdict(ex) for ex in self.benign_controls],
+            "exploit_sequence": [ex.to_dict() for ex in self.exploit_sequence],
+            "benign_controls": [ex.to_dict() for ex in self.benign_controls],
             "impact_summary": self.impact_summary,
             "oob_callback_nonce": self.oob_callback_nonce,
             "source_attempt_id": self.source_attempt_id,
@@ -330,8 +387,8 @@ class BypassVerdict:
             "evaluated_at": self.evaluated_at,
             "verdict": self.verdict,
             "variants_tested_count": self.variants_tested_count,
-            "blocked_examples": [asdict(x) for x in self.blocked_examples],
-            "winning_bypass_sequence": [asdict(x) for x in self.winning_bypass_sequence],
+            "blocked_examples": [x.to_dict() for x in self.blocked_examples],
+            "winning_bypass_sequence": [x.to_dict() for x in self.winning_bypass_sequence],
             "bypass_technique_summary": self.bypass_technique_summary,
         }
 

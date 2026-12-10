@@ -416,7 +416,7 @@ class LoopApplier:
                     if verdict.blocked_examples
                     else (0 if bypassed else verdict.variants_tested_count),
                     bypassed=bypassed,
-                    bypass_variants=tuple(x.__dict__ for x in verdict.winning_bypass_sequence),
+                    bypass_variants=tuple(x.to_dict() for x in verdict.winning_bypass_sequence),
                     worker_attempt_id=verdict.attempt_id,
                     notes=verdict.bypass_technique_summary,
                 )

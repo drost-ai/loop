@@ -746,22 +746,9 @@ class FindingSynthesisSession:
         exploit_suite_file = self.work_dir / "_gate_exploit.jsonl"
         det_pred_file.write_text(json.dumps(spec.detection_rule.predicate, indent=2), encoding="utf-8")
 
-        exploit_lines = []
-        for idx, ex in enumerate(self.proof.exploit_sequence):
-            exploit_lines.append(
-                json.dumps(
-                    {
-                        "label": f"exploit_step_{idx}",
-                        "method": ex.method,
-                        "path": ex.path,
-                        "raw_query": ex.raw_query,
-                        "query": ex.query,
-                        "headers": ex.headers,
-                        "content_type": ex.content_type,
-                        "body": ex.body,
-                    }
-                )
-            )
+        exploit_lines = [
+            json.dumps(ex.sample(f"exploit_step_{idx}")) for idx, ex in enumerate(self.proof.exploit_sequence)
+        ]
         exploit_suite_file.write_text("\n".join(exploit_lines) + "\n", encoding="utf-8")
 
         det_res = await self.run_workbench_shell(
@@ -802,23 +789,10 @@ class FindingSynthesisSession:
 
             if self.proof.benign_controls:
                 benign_file = self.work_dir / "_gate_benign.jsonl"
-                b_lines = []
-                for idx, bx in enumerate(self.proof.benign_controls):
-                    b_lines.append(
-                        json.dumps(
-                            {
-                                "label": f"benign_control_{idx}",
-                                "method": bx.method,
-                                "path": bx.path,
-                                "raw_query": bx.raw_query,
-                                "query": bx.query,
-                                "headers": bx.headers,
-                                "content_type": bx.content_type,
-                                "body": bx.body,
-                                "expect_match": False,
-                            }
-                        )
-                    )
+                b_lines = [
+                    json.dumps(bx.sample(f"benign_control_{idx}", expect_match=False))
+                    for idx, bx in enumerate(self.proof.benign_controls)
+                ]
                 benign_file.write_text("\n".join(b_lines) + "\n", encoding="utf-8")
                 vp_ben_res = await self.run_workbench_shell(
                     f"{self.settings.sentry_match_bin} -target {self.proof.target_id} "
@@ -1099,7 +1073,7 @@ def _build_bypass_hardening_prompt(
             f"The full machine-readable bypass report is staged in `bypass_round_{revision - 1}.json`:\n"
             f"- Variants tested by Drost Adversarial: {bypass_verdict.variants_tested_count}\n"
             f"- Bypass technique summary: {bypass_verdict.bypass_technique_summary}\n"
-            f"- Winning bypass HTTP sequence:\n```json\n{json.dumps([x.__dict__ for x in bypass_verdict.winning_bypass_sequence], indent=2)}\n```",
+            f"- Winning bypass HTTP sequence:\n```json\n{json.dumps([x.to_dict() for x in bypass_verdict.winning_bypass_sequence], indent=2)}\n```",
             "What you must do now:\n"
             "1. Inspect `bypass_round_" + str(revision - 1) + ".json` and understand the exact normalization, encoding, alternate primitive, content-type, or carrier gap Drost Adversarial exploited.\n"
             "2. Append the winning bypass sequence AND its cousin variants to `work/test_suite.jsonl`, keeping every prior exploit variant and every benign control.\n"
