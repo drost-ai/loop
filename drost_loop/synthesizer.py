@@ -2,8 +2,9 @@
 
 Architecture & Security Boundary:
 - Runs one persistent Tess Core session per finding (`finding_id`), configured
-  with any Tess Core provider profile (`openai`, `anthropic`, `google`, or `codex`)
-  authenticated via environment variables or an optional `provider_auth_path`.
+  with any Tess Core provider profile (`openai`, `anthropic`, `google`, `kimi`,
+  or `codex`) authenticated via environment variables, `provider_api_key_file`,
+  or an optional `provider_auth_path`.
 - Each synthesis round runs a full multi-step autonomous defense-engineering
   agent loop (`max_model_calls=36`, `max_minutes=15` by default).
 - Two-container hostile-data isolation: target responses and exploit payloads
@@ -254,7 +255,17 @@ class SynthesizerSettings:
     duration_seconds: int = 3600
 
     def resolved_auth_path(self) -> Path | None:
-        return self.provider_auth_path or self.codex_auth_path
+        if self.provider_auth_path is not None:
+            return self.provider_auth_path
+        if self.provider == "codex":
+            return self.codex_auth_path
+        return None
+
+    def resolved_model(self) -> str:
+        raw = str(self.model or "").strip()
+        if self.provider == "kimi" and raw.lower().startswith("kimi-"):
+            return raw[5:].lower()
+        return raw
 
 
 SYSTEM_PROMPT = """You are Drost Synthesizer: an elite runtime application-security defense engineer inside Drost Loop.
@@ -868,7 +879,7 @@ class SynthesizerEngine:
         tools = fs.tools()
         opts_kwargs: dict[str, Any] = {
             "provider": self.settings.provider,
-            "model": self.settings.model,
+            "model": self.settings.resolved_model(),
             "effort": self.settings.effort,
             "permission_mode": "dontAsk",
             "cwd": str(fs.case_dir),

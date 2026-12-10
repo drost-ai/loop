@@ -50,7 +50,7 @@ uv run drost-loop keygen --role adversarial --out-dir ./secrets
 
 ### 3. Configure Providers & Runtime
 
-Drost Loop supports standard [Tess Core](https://github.com/drost-ai/tess-core) model providers configured in [providers.yaml](providers.yaml) (`openai`, `anthropic`, `google`, and `codex`) via environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) or an optional `provider_auth_path`.
+Drost Loop supports standard [Tess Core](https://github.com/drost-ai/tess-core) model providers configured in [providers.yaml](providers.yaml) (`openai`, `anthropic`, `google`, `kimi`, and `codex`) via environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `KIMI_API_KEY`), `provider_api_key_file`, or an optional `provider_auth_path`.
 
 Copy [examples/loop-config.example.json](examples/loop-config.example.json) into your secrets directory and adjust `target_id`, `target_url`, `gateway_url`, and `sentry_url`.
 

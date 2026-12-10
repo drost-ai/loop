@@ -11,6 +11,7 @@
   "model": "gpt-5.4",
   "effort": "high",
   "providers_yaml": "/etc/drost-loop/providers.yaml",
+  "provider_api_key_file": "",
   "provider_auth_path": "",
   "state_dir": "/var/lib/drost-loop",
   "cases_dir": "/cases",

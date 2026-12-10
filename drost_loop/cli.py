@@ -147,8 +147,31 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         grant_id = str(best["grant_id"])
         grant_rev = int(best["revision"])
 
-    raw_auth_path = cfg.get("provider_auth_path") or cfg.get("codex_auth_path") or ""
+    provider_name = str(cfg.get("provider", "openai")).strip()
+    api_key_file = str(cfg.get("provider_api_key_file") or "").strip()
+    if api_key_file:
+        default_env_map = {
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "google": "GEMINI_API_KEY",
+            "kimi": "KIMI_API_KEY",
+            "codex": "OPENAI_API_KEY",
+        }
+        env_var = str(
+            cfg.get("provider_api_key_env") or default_env_map.get(provider_name, "OPENAI_API_KEY")
+        ).strip()
+        key_val = read_token(api_key_file)
+        if env_var and key_val:
+            os.environ[env_var] = key_val
+
+    raw_auth_path = cfg.get("provider_auth_path") or (
+        cfg.get("codex_auth_path") if provider_name == "codex" else ""
+    ) or ""
     auth_path = Path(raw_auth_path).expanduser().resolve() if str(raw_auth_path).strip() else None
+
+    raw_model = str(cfg.get("model", "gpt-5.4")).strip()
+    if provider_name == "kimi" and raw_model.lower().startswith("kimi-"):
+        raw_model = raw_model[5:].lower()
 
     synth_settings = SynthesizerSettings(
         state_dir=Path(cfg["state_dir"]).resolve(),
@@ -160,8 +183,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         else None,
         allow_local_workbench_for_tests=bool(cfg.get("allow_local_workbench_for_tests", False)),
         sentry_match_bin=str(cfg.get("sentry_match_bin", "sentry-match")),
-        provider=str(cfg.get("provider", "openai")),
-        model=str(cfg.get("model", "gpt-5.4")),
+        provider=provider_name,
+        model=raw_model,
         effort=str(cfg.get("effort", "high")),
         max_model_calls=int(cfg.get("max_model_calls", 36)),
         max_minutes=int(cfg.get("max_minutes", 15)),
