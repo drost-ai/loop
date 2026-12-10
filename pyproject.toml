@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drost-loop"
-version = "0.2.0"
+version = "0.3.0"
 description = "Drost Loop: adversarially-synthesized detections and verified runtime shields for Drost Sentry."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -44,6 +44,9 @@ license-files = ["LICENSE", "NOTICE", "LICENSING.md"]
 
 [tool.setuptools.packages.find]
 include = ["drost_loop*"]
+
+[tool.setuptools.package-data]
+"drost_loop.team" = ["prompts/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,18 +1,19 @@
 # Drost Loop Customer Defense Stack (deployed alongside Drost Sentry).
 #
-# Two-container hostile-data isolation:
-# - `workbench` runs with `network_mode: none`, zero credentials, zero Sentry
-#   tokens, and `/usr/local/bin/sentry-match` on PATH so the Synthesizer agent
-#   can execute Python evasion test suites against Sentry's real matcher safely.
-# - `synthesizer` holds the model provider credentials and scoped Sentry token,
-#   communicates with `workbench` over `/run/workbench/workbench.sock`, talks to
-#   Sentry Platform on the internal Sentry API network, and reaches the configured
-#   LLM provider + Drost Adversarial's mTLS/sealed-envelope endpoint.
+# Two containers, because findings are hostile data:
+# - `workbench` has no network (`network_mode: none`), no credentials and no Sentry
+#   token. Every command a model chooses runs here, and every file a model names is
+#   opened here. It has `sentry-match` on PATH for the team's own experiments.
+# - `synthesizer` holds the model provider's credentials and the scoped Sentry token.
+#   It runs the Tess Core sessions of the team, keeps the team board, runs Sentry's
+#   matcher itself for the check that decides what is installed, talks to Sentry
+#   Platform, and reaches the model provider and Drost Adversarial's mTLS endpoint.
+#   It writes the project folder of each case; the workbench's user cannot.
 name: drost-loop
 
 services:
   workbench:
-    image: ${LOOP_IMAGE:-drost-loop:0.2.0}
+    image: ${LOOP_IMAGE:-drost-loop:0.3.0}
     command: ["workbench", "--socket", "/run/workbench/workbench.sock", "--cases-dir", "/cases"]
     restart: unless-stopped
     user: "10002:10001"
@@ -29,7 +30,7 @@ services:
     cpus: 2
 
   synthesizer:
-    image: ${LOOP_IMAGE:-drost-loop:0.2.0}
+    image: ${LOOP_IMAGE:-drost-loop:0.3.0}
     profiles: ["job"]
     depends_on: [workbench]
     user: "10001:10001"

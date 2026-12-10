@@ -1,11 +1,15 @@
-"""Strict, versioned wire contracts for Drost Loop.
+"""Strict, versioned contracts for Drost Loop.
 
-Shared byte-for-byte with the Drost Adversarial Loop controller:
+Shared with the Drost Adversarial Loop controller, and so kept as they are on the wire:
 - drost.loop.exploit-proof.v1 (ExploitProof)
 - drost.loop.findings-bundle.v1 (FindingsBundle)
 - drost.loop.bypass-verdict.v1 (BypassVerdict)
-- drost.loop.defense-spec.v1 (DefenseSpec)
-- drost.loop.verification-receipt.v1 (VerificationReceipt)
+
+Loop's own, written by Loop and read by its operator:
+- drost.loop.defense-file.v1 (what the Synthesizer team leaves in its output folder)
+- drost.loop.defense-spec.v2 (DefenseSpec: one defence for one root cause, covering one or more findings)
+- drost.loop.validation-report.v1 (ValidationReport: Drost Adversarial's verdicts on a set of findings)
+- drost.loop.verification-receipt.v2 (VerificationReceipt: how one finding stands)
 
 An HTTP exchange may carry its body as exact bytes (`body_base64`). The field is left out when
 it is empty, so a proof that does not use it reads, writes and digests exactly as before.
@@ -25,8 +29,10 @@ from typing import Any, Literal
 FORMAT_EXPLOIT_PROOF = "drost.loop.exploit-proof.v1"
 FORMAT_FINDINGS_BUNDLE = "drost.loop.findings-bundle.v1"
 FORMAT_BYPASS_VERDICT = "drost.loop.bypass-verdict.v1"
-FORMAT_DEFENSE_SPEC = "drost.loop.defense-spec.v1"
-FORMAT_VERIFICATION_RECEIPT = "drost.loop.verification-receipt.v1"
+FORMAT_DEFENSE_FILE = "drost.loop.defense-file.v1"
+FORMAT_DEFENSE_SPEC = "drost.loop.defense-spec.v2"
+FORMAT_VALIDATION_REPORT = "drost.loop.validation-report.v1"
+FORMAT_VERIFICATION_RECEIPT = "drost.loop.verification-receipt.v2"
 
 PatchabilityClass = Literal["edge_patchable", "structural_guard", "detect_only_logic"]
 Severity = Literal["critical", "high", "medium", "low", "info"]
@@ -37,6 +43,25 @@ VALID_DETECTION_CLASSES = frozenset({"reconnaissance", "attempt", "consequence"}
 VALID_CARRIER_LOCATIONS = frozenset({"path", "query", "header", "cookie", "body"})
 VALID_BYPASS_VERDICTS = frozenset({"shield_held", "shield_bypassed", "inconclusive"})
 DETECTION_RULE_NAME_RE = re.compile(r"^[a-z][a-z0-9_.]{1,55}$")
+DEFENSE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,47}$")
+
+# How one finding stands when Loop has finished with it.
+STATE_ENFORCED_VERIFIED = "enforced_verified"  # enforced, and Drost Adversarial could not get past it
+STATE_ENFORCED_UNVERIFIED = "enforced_unverified"  # enforced, but its validation did not reach a verdict
+STATE_ENFORCED_BYPASSED = "enforced_bypassed"  # enforced, and Drost Adversarial still has a way past it
+STATE_SIMULATED_ONLY = "simulated_only"  # installed in simulate mode, as configured: it changes no traffic
+STATE_DETECT_ONLY = "detect_only"  # a detection rule only: nothing blocks
+STATE_REJECTED_IMPACT = "rejected_impact"  # refused because it would touch protected or legitimate traffic
+STATE_NOT_ADDRESSED = "not_addressed"  # the Synthesizer left no usable defence for it
+STATE_ABORTED = "aborted"  # an error stopped the work; the receipt says what is installed
+FINAL_STATES = frozenset({
+    STATE_ENFORCED_VERIFIED, STATE_ENFORCED_UNVERIFIED, STATE_ENFORCED_BYPASSED, STATE_SIMULATED_ONLY,
+    STATE_DETECT_ONLY, STATE_REJECTED_IMPACT, STATE_NOT_ADDRESSED, STATE_ABORTED,
+})
+
+# What a validation says of one finding. The first three are Drost Adversarial's own verdicts.
+VALIDATION_NOT_RUN = "not_validated"
+VALID_VALIDATION_VERDICTS = VALID_BYPASS_VERDICTS | {VALIDATION_NOT_RUN}
 
 
 def utc_now_iso() -> str:
@@ -311,6 +336,28 @@ class FindingsBundle:
     findings: tuple[ExploitProof, ...]
     format: str = FORMAT_FINDINGS_BUNDLE
 
+    def validate(self) -> None:
+        """What the bundle must be before anything is built on it: one target, and findings that
+        can be told apart."""
+        if not self.findings:
+            raise ValueError("the findings bundle carries no findings")
+        seen: set[str] = set()
+        for proof in self.findings:
+            proof.validate()
+            if proof.finding_id in seen:
+                raise ValueError(f"finding_id {proof.finding_id!r} is in the bundle twice")
+            seen.add(proof.finding_id)
+            if proof.target_id != self.target_id:
+                raise ValueError(
+                    f"finding {proof.finding_id!r} is for target {proof.target_id!r}; the bundle is for {self.target_id!r}"
+                )
+
+    def finding(self, finding_id: str) -> ExploitProof:
+        for proof in self.findings:
+            if proof.finding_id == finding_id:
+                return proof
+        raise KeyError(finding_id)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "format": self.format,
@@ -322,6 +369,9 @@ class FindingsBundle:
             "summary": self.summary,
             "findings": [f.to_dict() for f in self.findings],
         }
+
+    def digest(self) -> str:
+        return sha256_hex(canonical_json(self.to_dict()))
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "FindingsBundle":
@@ -470,29 +520,61 @@ class VirtualPatchSpec:
             raise ValueError("virtual patch reason is required")
 
 
+def _text(raw: dict[str, Any], key: str, label: str, *, required: bool = True) -> str:
+    """A field of a file the team wrote, which must be text: nothing is converted or guessed."""
+    value = raw.get(key)
+    if value is None and not required:
+        return ""
+    if not isinstance(value, str) or (required and not value.strip()):
+        raise ValueError(f"{label}.{key} must be {'non-empty ' if required else ''}text")
+    return value.strip()
+
+
+def _texts(raw: dict[str, Any], key: str, label: str, *, required: bool = False) -> tuple[str, ...]:
+    value = raw.get(key)
+    if value is None and not required:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value) or (required and not value):
+        raise ValueError(f"{label}.{key} must be a list of {'at least one ' if required else ''}non-empty text")
+    return tuple(item.strip() for item in value)
+
+
 @dataclass(frozen=True)
 class DefenseSpec:
-    """drost.loop.defense-spec.v1 — adapter-neutral synthesized defense."""
+    """drost.loop.defense-spec.v2 — one synthesized defence for one root cause.
+
+    A defence covers every finding in `finding_ids`: findings that share a root cause share a
+    defence. `name` is the team's own name for it and stays the same through its revisions.
+    """
 
     defense_id: str
+    name: str
     revision: int
-    finding_id: str
-    proof_digest: str
+    finding_ids: tuple[str, ...]
+    proof_digests: dict[str, str]  # by finding id
     target_id: str
     patchability_class: str
     detection_rule: DetectionSpec
     virtual_patch: VirtualPatchSpec | None
     rationale: str
+    group_ids: tuple[str, ...] = field(default_factory=tuple)
     bypass_resistance_notes: tuple[str, ...] = field(default_factory=tuple)
-    synthesizer_mode: str = "tess-core-synthesizer-v1"
+    assumptions: tuple[str, ...] = field(default_factory=tuple)
+    synthesizer_mode: str = "tess-core-team-v1"
     created_at: str = field(default_factory=utc_now_iso)
     format: str = FORMAT_DEFENSE_SPEC
 
     def validate(self) -> None:
         if self.format != FORMAT_DEFENSE_SPEC:
             raise ValueError(f"unexpected format {self.format!r}")
+        if not DEFENSE_NAME_RE.match(self.name):
+            raise ValueError(f"defence name {self.name!r} must match ^[a-z][a-z0-9_]{{2,47}}$")
         if self.revision < 1:
             raise ValueError("revision must be >= 1")
+        if not self.finding_ids or len(set(self.finding_ids)) != len(self.finding_ids):
+            raise ValueError("a defence covers at least one finding, each named once")
+        if set(self.proof_digests) != set(self.finding_ids):
+            raise ValueError("a defence carries the proof digest of every finding it covers")
         if self.patchability_class not in VALID_PATCHABILITY:
             raise ValueError(f"invalid patchability_class {self.patchability_class!r}")
         self.detection_rule.validate()
@@ -503,85 +585,273 @@ class DefenseSpec:
         if self.virtual_patch is not None:
             self.virtual_patch.validate()
 
+    @property
+    def primary_finding_id(self) -> str:
+        """The finding Sentry is given as this defence's citation: the first it covers. Sentry
+        cites one finding for a control; the others are named in the reason and in the receipts."""
+        return self.finding_ids[0]
+
+    def behaviour_digest(self) -> str:
+        """A digest of everything that decides what the defence does on the wire. Two revisions
+        with the same digest install the same rule and the same patch."""
+        return sha256_hex(canonical_json({
+            "finding_ids": sorted(self.finding_ids),
+            "patchability_class": self.patchability_class,
+            "detection_rule": {
+                "rule_name": self.detection_rule.rule_name,
+                "severity": self.detection_rule.severity,
+                "detection_class": self.detection_rule.detection_class,
+                "predicate": self.detection_rule.predicate,
+            },
+            "virtual_patch": self.virtual_patch.predicate if self.virtual_patch else None,
+        }))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "format": self.format,
             "defense_id": self.defense_id,
+            "name": self.name,
             "revision": self.revision,
-            "finding_id": self.finding_id,
-            "proof_digest": self.proof_digest,
+            "finding_ids": list(self.finding_ids),
+            "proof_digests": dict(self.proof_digests),
+            "group_ids": list(self.group_ids),
             "target_id": self.target_id,
             "patchability_class": self.patchability_class,
             "detection_rule": asdict(self.detection_rule),
             "virtual_patch": asdict(self.virtual_patch) if self.virtual_patch else None,
             "rationale": self.rationale,
             "bypass_resistance_notes": list(self.bypass_resistance_notes),
+            "assumptions": list(self.assumptions),
             "synthesizer_mode": self.synthesizer_mode,
             "created_at": self.created_at,
         }
 
+    @classmethod
+    def from_file(
+        cls,
+        raw: Any,
+        *,
+        bundle: FindingsBundle,
+        defense_id: str,
+        revision: int,
+        desired_mode: str,
+        duration_seconds: int,
+        synthesizer_mode: str,
+    ) -> "DefenseSpec":
+        """Read one defence as the team wrote it (drost.loop.defense-file.v1).
+
+        Nothing is repaired, renamed or dropped: a field that is not known, or not of the stated
+        kind, refuses the file with the reason. The predicates are kept exactly as written, for
+        Sentry's own compiler to accept or refuse.
+        """
+        label = "defence file"
+        if not isinstance(raw, dict):
+            raise ValueError(f"{label} must be a JSON object")
+        _reject_unknown(raw, {
+            "format", "defense", "groups", "findings", "patchability_class", "detection_rule", "virtual_patch",
+            "rationale", "bypass_resistance_notes", "assumptions",
+        }, label)
+        if raw.get("format") != FORMAT_DEFENSE_FILE:
+            raise ValueError(f"{label}.format must be {FORMAT_DEFENSE_FILE!r}")
+        findings = _texts(raw, "findings", label, required=True)
+        known = {proof.finding_id: proof for proof in bundle.findings}
+        if unknown := [finding for finding in findings if finding not in known]:
+            raise ValueError(f"{label}.findings names findings that are not in the bundle: {unknown}")
+
+        rule = raw.get("detection_rule")
+        if not isinstance(rule, dict):
+            raise ValueError(f"{label}.detection_rule must be an object")
+        _reject_unknown(rule, {"rule_name", "severity", "detection_class", "predicate", "reason"}, f"{label}.detection_rule")
+        if not isinstance(rule.get("predicate"), dict):
+            raise ValueError(f"{label}.detection_rule.predicate must be an object")
+        detection = DetectionSpec(
+            rule_name=_text(rule, "rule_name", f"{label}.detection_rule"),
+            severity=_text(rule, "severity", f"{label}.detection_rule"),
+            detection_class=_text(rule, "detection_class", f"{label}.detection_rule"),
+            predicate=rule["predicate"],
+            reason=_text(rule, "reason", f"{label}.detection_rule"),
+        )
+
+        patch_raw = raw.get("virtual_patch")
+        patch: VirtualPatchSpec | None = None
+        if patch_raw is not None:
+            if not isinstance(patch_raw, dict):
+                raise ValueError(f"{label}.virtual_patch must be an object, or null for a defence that only detects")
+            _reject_unknown(patch_raw, {"predicate", "reason"}, f"{label}.virtual_patch")
+            if not isinstance(patch_raw.get("predicate"), dict):
+                raise ValueError(f"{label}.virtual_patch.predicate must be an object")
+            patch = VirtualPatchSpec(
+                predicate=patch_raw["predicate"],
+                desired_mode=desired_mode,
+                duration_seconds=duration_seconds,
+                reason=_text(patch_raw, "reason", f"{label}.virtual_patch"),
+            )
+
+        spec = cls(
+            defense_id=defense_id,
+            name=_text(raw, "defense", label),
+            revision=revision,
+            finding_ids=findings,
+            proof_digests={finding: known[finding].digest() for finding in findings},
+            target_id=bundle.target_id,
+            patchability_class=_text(raw, "patchability_class", label),
+            detection_rule=detection,
+            virtual_patch=patch,
+            rationale=_text(raw, "rationale", label),
+            group_ids=_texts(raw, "groups", label),
+            bypass_resistance_notes=_texts(raw, "bypass_resistance_notes", label),
+            assumptions=_texts(raw, "assumptions", label),
+            synthesizer_mode=synthesizer_mode,
+        )
+        spec.validate()
+        return spec
+
 
 @dataclass(frozen=True)
-class BypassRoundResult:
+class FindingValidation:
+    """What a validation says of one finding."""
+
+    finding_id: str
+    verdict: str  # shield_held | shield_bypassed | inconclusive | not_validated
     round: int
-    variants_tested: int
-    blocked_count: int
-    bypassed: bool
-    bypass_variants: tuple[dict[str, Any], ...] = field(default_factory=tuple)
-    worker_attempt_id: str = ""
-    notes: str = ""
+    defense_name: str = ""
+    variants_tested: int = 0
+    technique_summary: str = ""
+    winning_bypass_sequence: tuple[HTTPExchange, ...] = field(default_factory=tuple)
+    attempt_id: str = ""
+    note: str = ""  # why there is no verdict, when there is none
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "finding_id": self.finding_id,
+            "verdict": self.verdict,
+            "round": self.round,
+            "defense_name": self.defense_name,
+            "variants_tested": self.variants_tested,
+            "technique_summary": self.technique_summary,
+            "winning_bypass_sequence": [x.to_dict() for x in self.winning_bypass_sequence],
+            "attempt_id": self.attempt_id,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
+class ValidationReport:
+    """drost.loop.validation-report.v1 — Drost Adversarial's verdicts on the findings of one
+    engagement, after one round of defences was applied. It is what a revision answers."""
+
+    engagement_id: str
+    target_id: str
+    round: int
+    findings: tuple[FindingValidation, ...]
+    created_at: str = field(default_factory=utc_now_iso)
+    format: str = FORMAT_VALIDATION_REPORT
+
+    def bypassed(self) -> tuple[str, ...]:
+        return tuple(item.finding_id for item in self.findings if item.verdict == "shield_bypassed")
+
+    def of(self, finding_id: str) -> FindingValidation | None:
+        return next((item for item in self.findings if item.finding_id == finding_id), None)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "format": self.format,
+            "engagement_id": self.engagement_id,
+            "target_id": self.target_id,
+            "round": self.round,
+            "created_at": self.created_at,
+            "findings": [item.to_dict() for item in self.findings],
+        }
+
+
+@dataclass(frozen=True)
+class OfflineCheck:
+    """What Sentry's own matcher said of a defence, run by Loop over the exact bytes of the bundle."""
+
+    exploit_exchanges: int = 0  # exchanges of this finding's exploit sequence
+    exploit_exchanges_matched: int = 0  # of those, how many the virtual patch (or the detection rule) matches
+    benign_controls: int = 0  # benign controls of every finding in the bundle
+    benign_controls_matched: int = 0  # of those, how many the virtual patch matches: must be 0
+
+
+@dataclass(frozen=True)
+class LiveCheck:
+    """What the gateway did when Loop replayed the bundle's own requests through it."""
+
+    exploit_replays: int = 0  # exchanges replayed: the ones the matcher says the patch matches
+    exploit_replays_blocked: int = 0  # answered 403 by Sentry
+    exploit_replay_errors: int = 0  # no answer at all: not counted as blocked
+    benign_controls: int = 0
+    benign_controls_passed: int = 0
 
 
 @dataclass(frozen=True)
 class VerificationReceipt:
-    """drost.loop.verification-receipt.v1 — immutable proof of safety + efficacy."""
+    """drost.loop.verification-receipt.v2 — how one finding stands, and on what evidence.
+
+    `final_state` says only what was observed. A finding is `enforced_verified` when its patch
+    is enforced, its own exploit was answered 403 by the gateway, and Drost Adversarial returned
+    `shield_held`. Anything less has its own state.
+    """
 
     loop_run_id: str
+    engagement_id: str
     finding_id: str
     proof_digest: str
-    defense_id: str
-    defense_revision: int
     target_id: str
-    adapter_kind: str
-    patchability_class: str
-    final_state: str  # enforced | simulated_only | detect_only | rejected_impact | rejected_unpatchable
-    detection_rule_id: str
-    action_id: str
-    incident_id: str
-    benign_controls_tested: int
-    benign_controls_passed: int
-    exploit_replays_blocked: int
-    impact_preview_id: str
-    protected_violations: int
-    bypass_rounds: tuple[BypassRoundResult, ...] = field(default_factory=tuple)
-    synthesizer_session_id: str = ""
+    final_state: str
+    adapter_kind: str = "drost_sentry"
+    defense_id: str = ""
+    defense_name: str = ""
+    defense_revision: int = 0
+    defense_finding_ids: tuple[str, ...] = field(default_factory=tuple)  # every finding the defence covers
+    group_ids: tuple[str, ...] = field(default_factory=tuple)
+    patchability_class: str = ""
+    detection_rule_id: str = ""
+    action_id: str = ""  # the action that is in force for this finding now; empty when none is
+    action_mode: str = ""  # enforce | simulate | ""
+    incident_id: str = ""
+    impact_preview_id: str = ""
+    impact_preview_state: str = ""  # sufficient | insufficient | stale: Sentry's own traffic baseline
+    protected_violations: int = 0
+    offline_check: OfflineCheck = field(default_factory=OfflineCheck)
+    live_check: LiveCheck = field(default_factory=LiveCheck)
+    validations: tuple[FindingValidation, ...] = field(default_factory=tuple)  # one for each round it was validated in
     synthesizer_model_calls: int = 0
     notes: str = ""
     completed_at: str = field(default_factory=utc_now_iso)
     format: str = FORMAT_VERIFICATION_RECEIPT
 
+    def __post_init__(self) -> None:
+        if self.final_state not in FINAL_STATES:
+            raise ValueError(f"unknown final_state {self.final_state!r}")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "format": self.format,
             "loop_run_id": self.loop_run_id,
+            "engagement_id": self.engagement_id,
             "finding_id": self.finding_id,
             "proof_digest": self.proof_digest,
-            "defense_id": self.defense_id,
-            "defense_revision": self.defense_revision,
             "target_id": self.target_id,
             "adapter_kind": self.adapter_kind,
-            "patchability_class": self.patchability_class,
             "final_state": self.final_state,
+            "defense_id": self.defense_id,
+            "defense_name": self.defense_name,
+            "defense_revision": self.defense_revision,
+            "defense_finding_ids": list(self.defense_finding_ids),
+            "group_ids": list(self.group_ids),
+            "patchability_class": self.patchability_class,
             "detection_rule_id": self.detection_rule_id,
             "action_id": self.action_id,
+            "action_mode": self.action_mode,
             "incident_id": self.incident_id,
-            "benign_controls_tested": self.benign_controls_tested,
-            "benign_controls_passed": self.benign_controls_passed,
-            "exploit_replays_blocked": self.exploit_replays_blocked,
             "impact_preview_id": self.impact_preview_id,
+            "impact_preview_state": self.impact_preview_state,
             "protected_violations": self.protected_violations,
-            "bypass_rounds": [asdict(r) for r in self.bypass_rounds],
-            "synthesizer_session_id": self.synthesizer_session_id,
+            "offline_check": asdict(self.offline_check),
+            "live_check": asdict(self.live_check),
+            "validations": [item.to_dict() for item in self.validations],
             "synthesizer_model_calls": self.synthesizer_model_calls,
             "notes": self.notes,
             "completed_at": self.completed_at,
@@ -589,3 +859,7 @@ class VerificationReceipt:
 
     def digest(self) -> str:
         return sha256_hex(canonical_json(self.to_dict()))
+
+    def sealed(self) -> dict[str, Any]:
+        """The receipt as it is written: its fields, and the SHA-256 of their canonical JSON."""
+        return {**self.to_dict(), "receipt_digest": self.digest()}

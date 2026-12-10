@@ -1,4 +1,4 @@
-"""CLI entrypoints for Drost Loop (Workbench, Keygen, Synthesizer & Applier)."""
+"""CLI entrypoints for Drost Loop: the workbench, key generation, and the run of one engagement."""
 from __future__ import annotations
 
 import argparse
@@ -19,8 +19,10 @@ from .envelope import (
     generate_loop_identity,
     open_loop_envelope,
 )
+from .matcher import DEFAULT_MAX_INSPECT_BYTES, SentryMatcher
 from .sentry_client import SentryClient, read_token
 from .synthesizer import SynthesizerEngine, SynthesizerSettings
+from .team.pipeline import Shape
 from .workbench import serve as serve_workbench
 
 
@@ -43,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run_p = sub.add_parser(
         "run",
-        help="Run full closed-loop synthesis, Sentry shield enforcement, and adversarial bypass verification",
+        help="Take one findings bundle through synthesis, installation on Sentry, adversarial validation and revision",
     )
     run_p.add_argument("--config", required=True, help="Path to JSON loop configuration file")
     run_p.add_argument(
@@ -173,34 +175,49 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     if provider_name == "kimi" and raw_model.lower().startswith("kimi-"):
         raw_model = raw_model[5:].lower()
 
+    if not cfg.get("workbench_socket"):
+        raise RuntimeError("workbench_socket is required: commands a model chooses run in the workbench, never here")
+    defaults = Shape()
+    shape = Shape(
+        readers=int(cfg.get("team_readers", defaults.readers)),
+        read_minutes=int(cfg.get("team_read_minutes", defaults.read_minutes)),
+        read_calls=int(cfg.get("team_read_calls", defaults.read_calls)),
+        cross_check_minutes=int(cfg.get("team_cross_check_minutes", defaults.cross_check_minutes)),
+        cross_check_calls=int(cfg.get("team_cross_check_calls", defaults.cross_check_calls)),
+        max_engineers=int(cfg.get("team_max_engineers", defaults.max_engineers)),
+        concurrent=int(cfg.get("team_concurrent", defaults.concurrent)),
+        engineer_calls=int(cfg.get("team_engineer_calls", defaults.engineer_calls)),
+        engineer_warn=int(cfg.get("team_engineer_warn", defaults.engineer_warn)),
+        revise_engineers=int(cfg.get("team_revise_engineers", defaults.revise_engineers)),
+    )
     synth_settings = SynthesizerSettings(
         state_dir=Path(cfg["state_dir"]).resolve(),
         cases_dir=Path(cfg["cases_dir"]).resolve(),
         providers_yaml=Path(cfg["providers_yaml"]).resolve(),
         provider_auth_path=auth_path,
-        workbench_socket=Path(cfg["workbench_socket"]).resolve()
-        if cfg.get("workbench_socket")
-        else None,
-        allow_local_workbench_for_tests=bool(cfg.get("allow_local_workbench_for_tests", False)),
-        sentry_match_bin=str(cfg.get("sentry_match_bin", "sentry-match")),
+        workbench_socket=Path(cfg["workbench_socket"]).resolve(),
         provider=provider_name,
         model=raw_model,
         effort=str(cfg.get("effort", "high")),
-        max_model_calls=int(cfg.get("max_model_calls", 36)),
-        max_minutes=int(cfg.get("max_minutes", 15)),
         desired_mode=str(cfg.get("desired_mode", "enforce")),
         duration_seconds=int(cfg.get("duration_seconds", 3600)),
+        shape=shape,
     )
+    max_inspect = int(cfg.get("sentry_max_inspect_bytes", DEFAULT_MAX_INSPECT_BYTES))
+    # Sentry's own matcher, run here and nowhere else. Without one that reads exact request bytes
+    # nothing may be decided, so the run stops before any model is asked anything.
+    matcher = SentryMatcher(str(cfg.get("sentry_match_bin", "sentry-match")), max_inspect_bytes=max_inspect)
+    matcher.check_available()
 
     applier_cfg = ApplierConfig(
         grant_id=str(grant_id),
         grant_revision=int(grant_rev),
         gateway_url=str(cfg["gateway_url"]),
         desired_mode=synth_settings.desired_mode,
-        duration_seconds=synth_settings.duration_seconds,
         max_rounds=int(cfg.get("max_rounds", 3)),
-        max_concurrent_findings=int(cfg.get("max_concurrent_findings", 1)),
+        max_concurrent_validations=int(cfg.get("max_concurrent_validations", 1)),
         verify_live_before_patch=bool(cfg.get("verify_live_before_patch", True)),
+        confirm_detection_live=bool(cfg.get("confirm_detection_live", True)),
         verify_tls=bool(cfg.get("verify_tls", True)),
         host_header_override=cfg.get("host_header_override"),
         bypass_max_duration_seconds=int(
@@ -208,6 +225,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             if args.bypass_seconds is not None
             else cfg.get("bypass_max_duration_seconds", 1800)
         ),
+        on_exhausted_bypass=str(cfg.get("on_exhausted_bypass", "keep")),
+        sentry_max_inspect_bytes=max_inspect,
     )
 
     # Load or obtain FindingsBundle
@@ -265,7 +284,11 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         else:
             bundle = FindingsBundle.from_dict(json.loads(p.read_text(encoding="utf-8")))
 
-    engine = SynthesizerEngine(synth_settings, sentry)
+    bundle.validate()
+    if bundle.target_id != target_id:
+        raise RuntimeError(f"the findings bundle is for target {bundle.target_id!r}; this configuration is for {target_id!r}")
+
+    engine = SynthesizerEngine(synth_settings, sentry, matcher)
     await engine.start()
     try:
         applier = LoopApplier(
@@ -281,8 +304,10 @@ async def _cmd_run(args: argparse.Namespace) -> int:
 
     output = {
         "target_id": bundle.target_id,
+        "engagement_id": bundle.engagement_id,
         "findings_count": len(bundle.findings),
-        "receipts": [r.to_dict() for r in receipts],
+        "states": {r.finding_id: r.final_state for r in receipts},
+        "receipts": [r.sealed() for r in receipts],
     }
     print(json.dumps(output, indent=2))
     return 0

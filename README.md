@@ -1,8 +1,8 @@
 # Drost Loop
 
-**Drost Loop** is an autonomous defense-synthesis and runtime virtual-patching plane owned by **Trinity Cloud Inc. dba Drost**. It ingests machine-readable vulnerability proofs, synthesizes bespoke application-specific detections and traffic-verified runtime shields for [Drost Sentry](https://github.com/drost-ai/sentry), and coordinates closed-loop bypass verification—without waiting on human code-review cycles or recording routine benign traffic to disk.
+**Drost Loop** is an autonomous defense-synthesis and runtime virtual-patching plane owned by **Trinity Cloud Inc. dba Drost**. It takes the machine-readable findings of a red-team engagement, has a team of agents turn them into application-specific detection rules and virtual patches for [Drost Sentry](https://github.com/drost-ai/sentry), installs what passes its own checks, and has the red team attack every finding again to say which defences held.
 
-> **Core Loop:** Validate $\rightarrow$ Prove $\rightarrow$ Synthesize $\rightarrow$ Impact-Preview $\rightarrow$ Bypass-Verify $\rightarrow$ Enforce $\rightarrow$ Auto-Retire on Code Fix
+> **The loop:** Prove $\rightarrow$ Read $\rightarrow$ Build $\rightarrow$ Check $\rightarrow$ Install $\rightarrow$ Validate $\rightarrow$ Revise
 
 Python 3.12+ · Linux and macOS · Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE), [LICENSING.md](LICENSING.md))
 
@@ -15,18 +15,38 @@ Application security has historically suffered from two disconnected failure mod
 1. **Discovery without immediate protection:** Even when autonomous validation discovers a real vulnerability in hours, engineering teams still need days or weeks to review, test, stage, and deploy a root-cause code change—and do not blindly merge AI-generated patches into sensitive application logic.
 2. **Static signatures without application truth:** Generic WAF rule sets guess attack patterns in advance without knowing an application's specific routes, parameter carriers, or legitimate traffic shapes, forcing operators to choose between easy bypasses and production false positives.
 
-Drost Loop inverts runtime defense by using **verified exploit proofs** as the compiler input for **route- and carrier-specific detections and virtual patches**.
+Drost Loop uses **verified exploit proofs** as the input for **route- and carrier-specific detections and virtual patches**, and treats a defence as proven only when the red team that found the flaw could not get past it.
+
+---
+
+## How It Works
+
+1. **Drost Adversarial** finishes an engagement and sends a findings bundle: for each finding, the exact requests that exploit it and legitimate requests that must keep working. A request body is carried as exact bytes where text cannot hold it.
+2. **Readers** (agents on [Tess Core](https://github.com/drost-ai/tess-core)), blind to each other, each read the whole bundle and everything Sentry says of the target. Each writes one sourced row for every root cause that needs a defence, and the readers then check each other's rows against the evidence. Code lays the rows side by side as **the board**. No model merges or decides between them. The board's defence groups are the units of work: findings that share a root cause share a group.
+3. **Engineers** start a few at a time, each after the one before has claimed. Each claims groups of the board on a shared **team board**, builds one detection rule and, where it is safe, one virtual patch for each root cause, and posts what the others need. As many are started as there are groups to claim, up to a limit. The last one starts when the rest have finished and tests the whole set.
+4. **Loop checks the result itself**, outside the workbench, with Sentry's own compiler and matcher over the exact requests of the bundle it holds. A defence that does not pass is not installed.
+5. **Sentry applies** what passed: a detection rule, then the patch in simulate mode, then its promotion to enforce. Loop replays the bundle's own requests through the gateway: the exploit must come back 403, and a legitimate request that is now blocked takes the patch off.
+6. **Drost Adversarial attacks every finding again** and returns a verdict for each. Where a finding was bypassed, a smaller team revises its defence, the revision replaces the installed patch in one step, and the findings it covers are attacked again. Defences whose findings all held are not touched.
+7. Each finding gets a **receipt** that says only what was observed.
 
 ---
 
 ## Architecture Highlights
 
-- **Persistent Agentic Synthesis on [Tess Core](https://github.com/drost-ai/tess-core):** Spawns one dedicated, persistent Tess Core session per `finding_id` (`max_model_calls=36`, `max_minutes=15` per round). If a bypass verification round evades Round 1's shield, Round 2 resumes inside the exact same session with full memory of prior predicates, benign controls, and the evasion trace.
-- **Two-Container Hostile-Data Isolation:** HTTP transcripts, payload strings, and target responses are treated as untrusted, prompt-injection-capable data. Commands executed by the Synthesizer model's `Shell` tool never run inside the `synthesizer` process holding model credentials or Sentry tokens—they run over a Unix domain socket inside a separate `network_mode: none`, read-only `workbench` container bundling `sentry-match`.
-- **Exact Engine Parity via `sentry-match`:** Before a `DefenseSpec` can be accepted, it is mechanically compiled and tested inside the workbench against Sentry's exact `http-canon.v1` canonicalizer and RE2 complexity budgets, verifying 100% match on the exploit sequence and 0% false positives on benign controls.
-- **Model-Free Mechanical Applier (`LoopApplier`):** Enforces target scoping, standing-grant bounds, protected-route carve-outs, and serialized `Preview` $\rightarrow$ `Simulate` $\rightarrow$ `Benign Control Check` $\rightarrow$ `Enforce` transitions outside the LLM, emitting an immutable SHA-256 `VerificationReceipt` per finding.
-- **Honest Patchability Taxonomy:** Distinguishes `edge_patchable` (`Class A`) and `structural_guard` (`Class B`) findings from stateful business-logic flaws (`detect_only_logic` / `Class C`, such as horizontal IDOR), emitting bespoke behavioral detection rules for `Class C` without fabricating brittle stateless blocks.
-- **Signed & Sealed mTLS Transport:** Cross-plane communication with an adversarial validation controller uses TLS 1.3 client-certificate mTLS wrapping `Ed25519`-signed, ephemeral-`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305` sealed envelopes (`drost.loop.sealed-envelope.v1`).
+- **A team, not a session per finding.** Every member sees the whole bundle. Findings that share a root cause get one defence, and two defences never collide on one route and field, because the work is divided on a shared board before anyone builds.
+- **Two-container hostile-data isolation.** Findings are untrusted, prompt-injection-capable data. Every command a model chooses, and every file a model names, is run or opened in a separate `network_mode: none` `workbench` container that holds no credentials. The `synthesizer` container holds the model credentials and the Sentry token, and runs only Loop's own code there.
+- **The deciding check is Loop's, not the team's.** `sentry-match` is Sentry's canonicaliser, compiler and matcher as a program. Loop runs it in its own container, over predicates read strictly from the team's files and requests built from the bundle in memory. It fails closed: a missing matcher, or one that cannot read exact request bytes, stops the run before any model is asked anything.
+- **A model-free applier (`LoopApplier`).** Scoping to the target and the standing grant, Sentry's impact preview, the simulate-then-enforce sequence, the replays through the gateway and the rollback are all outside the models. Promotion and replacement use Sentry's `renews`, so there is no moment in which an old patch is gone and its replacement is not there.
+- **Receipts that do not overstate.** `enforced_verified` means the patch is enforced, its own exploit came back 403 from the gateway, and Drost Adversarial returned `shield_held`. A validation without a verdict leaves `enforced_unverified`. A patch the red team still gets past after the last round is `enforced_bypassed`: it stays in force and is said to be partial. Each receipt is written with the SHA-256 of its content.
+- **Honest patchability.** `edge_patchable` and `structural_guard` findings get a patch. Flaws that are the same on the wire as legitimate use (`detect_only_logic`, such as horizontal IDOR) get a detection rule and no block. A finding the team could give nothing is reported as `not_addressed`, with the reason.
+- **Signed and sealed transport.** Communication with the adversarial controller uses TLS 1.3 mTLS wrapping `Ed25519`-signed, ephemeral-`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305` sealed envelopes (`drost.loop.sealed-envelope.v1`).
+
+### What it does not do
+
+- It defends at the HTTP edge with what Sentry's predicates can express. Sentry does not parse request bodies: a patch for a payload inside a multipart or JSON body matches bytes, not fields. Where the place a payload travels is free text, no predicate separates attack from legitimate use cleanly, and the honest result is a partial patch or a detection rule.
+- Loop's checks test a defence against the requests in the bundle: a handful of attacks and a handful of legitimate requests. In Sentry's `hit_only` mode there is no traffic baseline, so those requests and the operator's labelled samples are all that stand for legitimate use.
+- A patch has a lifetime (`duration_seconds`) and then expires. Loop does not renew it and does not know when the application's code has been fixed.
+- An interrupted run is not resumed.
 
 ---
 
@@ -41,6 +61,8 @@ uv sync
 uv run pytest -v
 ```
 
+The tests run the whole loop on the real Tess Core runtime with scripted models, and decide with Sentry's real matcher. They build `sentry-match` from a Sentry checkout beside this repository (Go required), or use the one named by `SENTRY_MATCH_BIN`. Without either, the tests that need it are skipped.
+
 ### 2. Generate Cryptographic Identities (for Remote Validation Transport)
 
 ```bash
@@ -52,38 +74,40 @@ uv run drost-loop keygen --role adversarial --out-dir ./secrets
 
 Drost Loop supports standard [Tess Core](https://github.com/drost-ai/tess-core) model providers configured in [providers.yaml](providers.yaml) (`openai`, `anthropic`, `google`, `kimi`, and `codex`) via environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `KIMI_API_KEY`), `provider_api_key_file`, or an optional `provider_auth_path`.
 
-Copy [examples/loop-config.example.json](examples/loop-config.example.json) into your secrets directory and adjust `target_id`, `target_url`, `gateway_url`, and `sentry_url`.
+Copy [examples/loop-config.example.json](examples/loop-config.example.json) into your secrets directory and adjust `target_id`, `target_url`, `gateway_url`, and `sentry_url`. The `team_*` keys size the team: readers, the most engineers that build, how many work at once, and each engineer's budget of model calls. `on_exhausted_bypass` is `keep` or `revoke`.
 
 ### 4. Run with Docker Compose (Two-Container Isolation)
 
 ```bash
-docker build -t drost-loop:0.2.0 .
+docker build -t drost-loop:0.3.0 .
 
 # Start the networkless workbench daemon
 LOOP_SECRETS_DIR=/path/to/secrets docker compose up -d workbench
 
-# Synthesize and enforce shields from a local findings bundle
+# Take a local findings bundle through the loop
 LOOP_SECRETS_DIR=/path/to/secrets \
 OPENAI_API_KEY="$OPENAI_API_KEY" \
 docker compose run --rm synthesizer \
   run --config /run/loop-secrets/loop-config.json \
-  --findings-json /run/loop-secrets/findings.jsonl
+  --findings-json /run/loop-secrets/findings-bundle.json
 ```
 
-When paired with a Drost Adversarial validation controller over mTLS, pass `--discover` (or `--remote-attempt-dir <dir>`) to execute closed-loop discovery, synthesis, enforcement, and multi-round bypass verification automatically.
+The image builds `sentry-match` from Sentry (`SENTRY_REF`) and the build fails if it cannot read exact request bytes. When paired with a Drost Adversarial validation controller over mTLS, pass `--discover` (or `--remote-attempt-dir <dir>`) to run discovery first; with a controller configured, every enforced patch is attacked again. Without one, patches are installed and reported `enforced_unverified`.
+
+What a run leaves under `state_dir`: `receipts/` (one sealed receipt per finding and one summary of the engagement), `traces/` (what every member of the team did, in order) and `boards/` (the team board).
 
 ---
 
 ## Documentation
 
 - [VISION.md](VISION.md) — Product thesis, patchability taxonomy (`Class A` / `Class B` / `Class C`), and non-negotiable safety invariants.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Component boundaries, hostile-data isolation, wire schemas (`drost.loop.*`), and shield lifecycle state machine.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Component boundaries, hostile-data isolation, the team, the checks, the contracts (`drost.loop.*`), and what each receipt state means.
 - [LICENSING.md](LICENSING.md) — Apache-2.0 license scope, trademark terms, and third-party notices.
 
 ## Related Open-Source Repositories
 
-- [Drost Sentry (`drost-ai/sentry`)](https://github.com/drost-ai/sentry) — Wire-speed inline HTTP security gateway (`hit_only` Shield Mode, dynamic detection rules, virtual patches, and `sentry-match`).
-- [Tess Core (`drost-ai/tess-core`)](https://github.com/drost-ai/tess-core) — Zero-dependency pure-Python persistent agent runtime powering Drost Synthesizer.
+- [Drost Sentry (`drost-ai/sentry`)](https://github.com/drost-ai/sentry) — Inline HTTP security gateway (`hit_only` Shield Mode, dynamic detection rules, virtual patches, and `sentry-match`).
+- [Tess Core (`drost-ai/tess-core`)](https://github.com/drost-ai/tess-core) — Pure-Python persistent agent runtime that the Synthesizer team runs on.
 
 ## License
 

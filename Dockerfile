@@ -40,13 +40,15 @@ RUN groupadd --gid 10001 drostloop \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin synthesizer \
     && useradd --uid 10002 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin workbench \
     && mkdir -p /cases /run/workbench /var/lib/drost-loop /usr/share/licenses/drost-loop \
-    && chown 10001:10001 /cases /var/lib/drost-loop && chmod 0775 /cases && chmod 0700 /var/lib/drost-loop \
+    && chown 10001:10001 /cases /var/lib/drost-loop && chmod 0755 /cases && chmod 0700 /var/lib/drost-loop \
     && chown 10002:10001 /run/workbench && chmod 0770 /run/workbench
 
 COPY LICENSE NOTICE LICENSING.md /usr/share/licenses/drost-loop/
 COPY --from=python-build /opt/drost-loop /opt/drost-loop
 COPY --from=sentry-match-build /out/sentry-match /usr/local/bin/sentry-match
-RUN chmod 0755 /usr/local/bin/sentry-match
+# Loop refuses a sentry-match that cannot read exact request bytes. Fail the build, not the first run.
+RUN chmod 0755 /usr/local/bin/sentry-match \
+    && /usr/local/bin/sentry-match -features | grep -q '"body_base64"'
 COPY providers.yaml /etc/drost-loop/providers.yaml
 
 ENV PATH=/opt/drost-loop/bin:/usr/local/bin:/usr/bin:/bin \
