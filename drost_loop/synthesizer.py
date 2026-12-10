@@ -328,7 +328,9 @@ CRITICAL SENTRY PREDICATE RULES:
    - `pattern`: Go RE2 regular expression <= 256 chars (NO PCRE lookaheads `(?!...)` or backreferences `\\1`!).
    - **RE2 REPEAT COST LIMIT**: Sentry rejects bounded quantifiers like `.{0,80}` or `[a-z]{1,120}` when `repeat > 100` or when `len(prog.Inst) * max_inspect_bytes > 16777216`! ALWAYS prefer unbounded `*` or `+` (which compile to 3 RE2 instructions!) over `{0,50}` bounded ranges!
    - `pattern_case_insensitive`: boolean.
-   - `on_indeterminate`: `"pass"` or `"deny"` (prefer `"pass"` so oversized legitimate uploads aren't broken unless oversized bodies are themselves the attack).
+   - `literals`: optional array (up to 4–8 items, each 4..256 printable ASCII bytes) of `{"text": "...", "ascii_case_insensitive": true}` matched byte-for-byte with logical **OR** (any literal match triggers the body clause; note each literal counts toward the grant's condition budget).
+   - **BINARY MULTIPART UTF-8 RULE (`drost.sentry.body-matcher.v1`)**: `body.pattern` requires the entire inspected body prefix to be valid UTF-8; when a `multipart/form-data` request carries binary file bytes (such as PNG `\x89PNG` or JPEG `\xff\xd8`) alongside text fields, `body.pattern` evaluates to `indeterminate (invalid_utf8)`, so `pattern` alone with `on_indeterminate: "pass"` will NOT match live binary multipart uploads! Whenever defending a `multipart/form-data` upload endpoint that carries binary files, ALWAYS include 1–4 high-signal `body.literals` (evaluated on raw bytes BEFORE UTF-8 validation, e.g. distinctive injected table/column/tag/directive tokens that never appear in normal user text or binary headers) in addition to `pattern`!
+   - `on_indeterminate`: `"pass"` or `"deny"` (prefer `"pass"` so oversized or binary legitimate uploads aren't broken unless oversized bodies are themselves the attack).
 4. `detection_rule.rule_name` MUST match `^[a-z][a-z0-9_.]{1,55}$` (lowercase letters, digits, underscores, dots — NO HYPHENS `-`!).
 
 THREE PATCHABILITY CLASSES (`patchability_class`):
