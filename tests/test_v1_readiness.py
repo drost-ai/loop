@@ -452,3 +452,30 @@ def test_resume_recovers_mid_validation_and_preserves_multi_finding_citations(
         assert cli.main(["run", "--config", str(config_path), "--resume", run_id]) == 0
         cli_out = json.loads(capsys.readouterr().out)
         assert cli_out["receipts"][0]["loop_run_id"] == run_id
+
+
+def test_grounding_excluding_installed_filters_own_controls_on_resume() -> None:
+    grounding = Grounding(
+        grant={"grant_id": "gr_1"},
+        route_shapes={},
+        active_controls={
+            "target": "shop-demo",
+            "active_detection_rules": [
+                {"rule_id": "dr_pre", "rule_name": "shop.preexisting_rule"},
+                {"rule_id": "dr_own1", "rule_name": "shop.own_held_rule"},
+                {"rule_id": "dr_own2", "rule_name": "shop.own_bypassed_rule"},
+            ],
+            "active_actions": [
+                {"action_id": "ac_pre", "mode": "enforce", "state": "verified"},
+                {"action_id": "ac_own1", "mode": "enforce", "state": "verified"},
+            ],
+        },
+        limits=Limits(8, 65536, 3600),
+    )
+    filtered = grounding.excluding_installed(
+        rule_ids={"dr_own1"},
+        rule_names={"shop.own_bypassed_rule"},
+        action_ids={"ac_own1"},
+    )
+    assert [r["rule_id"] for r in filtered.active_controls["active_detection_rules"]] == ["dr_pre"]
+    assert [a["action_id"] for a in filtered.active_controls["active_actions"]] == ["ac_pre"]

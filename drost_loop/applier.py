@@ -312,6 +312,24 @@ class LoopApplier:
             grounding = await asyncio.to_thread(collect_grounding, self.sentry, bundle.target_id, cfg.grant_id,
                                                 matcher_max_inspect_bytes=cfg.sentry_max_inspect_bytes)
             if ckpt is not None:
+                own_rule_ids = {s.rule_id for s in ckpt.installed.values() if s.rule_id}
+                own_action_ids = {s.action_id for s in ckpt.installed.values() if s.action_id}
+                own_rule_names: set[str] = set()
+                for raw_txt in [*(m.get("text", "") for m in ckpt.accepted_texts.values()),
+                                *(s.accepted_text for s in ckpt.installed.values())]:
+                    if not raw_txt:
+                        continue
+                    try:
+                        rn = str(((json.loads(raw_txt).get("detection_rule") or {}).get("rule_name")) or "")
+                        if rn:
+                            own_rule_names.add(rn)
+                    except Exception:  # noqa: BLE001
+                        pass
+                grounding = grounding.excluding_installed(
+                    rule_ids=own_rule_ids,
+                    rule_names=own_rule_names,
+                    action_ids=own_action_ids,
+                )
                 self.baseline = Baseline(blocked=set(ckpt.baseline_blocked), unanswered=set(ckpt.baseline_unanswered))
                 for fid, items in ckpt.validations.items():
                     if fid in validations:

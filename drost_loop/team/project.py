@@ -53,6 +53,35 @@ class Grounding:
     active_controls: dict[str, Any] = field(default_factory=dict)
     limits: Limits = field(default_factory=Limits)
 
+    def excluding_installed(
+        self,
+        *,
+        rule_ids: set[str] | frozenset[str] = frozenset(),
+        rule_names: set[str] | frozenset[str] = frozenset(),
+        action_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> "Grounding":
+        """Filter out controls installed by this engagement itself when resuming from a checkpoint."""
+        if not isinstance(self.active_controls, dict) or "unavailable" in self.active_controls:
+            return self
+        filtered = dict(self.active_controls)
+        if isinstance(filtered.get("active_detection_rules"), list):
+            filtered["active_detection_rules"] = [
+                r for r in filtered["active_detection_rules"]
+                if not isinstance(r, dict)
+                or (str(r.get("rule_id") or "") not in rule_ids and str(r.get("rule_name") or "") not in rule_names)
+            ]
+        if isinstance(filtered.get("active_actions"), list):
+            filtered["active_actions"] = [
+                a for a in filtered["active_actions"]
+                if not isinstance(a, dict) or str(a.get("action_id") or "") not in action_ids
+            ]
+        return Grounding(
+            grant=self.grant,
+            route_shapes=self.route_shapes,
+            active_controls=filtered,
+            limits=self.limits,
+        )
+
 
 def collect_grounding(sentry: SentryClient, target_id: str, grant_id: str, *,
                       matcher_max_inspect_bytes: int = DEFAULT_MAX_INSPECT_BYTES) -> Grounding:
