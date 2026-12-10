@@ -226,8 +226,10 @@ class Run:
         self.files: dict[str, dict] = {}
 
 
-def run_engagement(tmp_path: Path, standin: StandIn, sentry_match_bin: str, bundle: FindingsBundle, *, verifier=None, programs=None,
+def run_engagement(tmp_path: Path, standin: Any, sentry_match_bin: str, bundle: FindingsBundle, *, verifier=None, programs=None,
                    shape: Shape = SHAPE, **cfg: Any) -> Run:
+    """Take a bundle through the whole loop. `standin` says where Sentry is: `url` is its platform API,
+    and `gateway_url` and `token` are given when they are not the stand-in's."""
     run = Run()
     made = programs or (lambda name, seen: reader(int(name.split("-")[1])) if name.startswith("reader-") else engineer(seen))
 
@@ -242,7 +244,7 @@ def run_engagement(tmp_path: Path, standin: StandIn, sentry_match_bin: str, bund
         ready, stop = asyncio.Event(), asyncio.Event()
         server = asyncio.create_task(serve_workbench(socket_path, cases, ready=ready, stop=stop))
         await ready.wait()
-        sentry = SentryClient(standin.url, "test-token")
+        sentry = SentryClient(standin.url, getattr(standin, "token", "test-token"))
         settings = SynthesizerSettings(state_dir=tmp_path / "state", cases_dir=cases, providers_yaml=ROOT / "providers.yaml",
                                        workbench_socket=socket_path, shape=shape)
         engine = SynthesizerEngine(settings, sentry, SentryMatcher(sentry_match_bin), provider_override=program)
@@ -250,7 +252,8 @@ def run_engagement(tmp_path: Path, standin: StandIn, sentry_match_bin: str, bund
         try:
             applier = LoopApplier(
                 sentry=sentry, synthesizer=engine, custom_bypass_verifier=verifier, receipts_dir=tmp_path / "receipts",
-                cfg=ApplierConfig(**{"grant_id": GRANT_ID, "grant_revision": 1, "gateway_url": standin.url, "policy_sync_wait_seconds": 0.01,
+                cfg=ApplierConfig(**{"grant_id": GRANT_ID, "grant_revision": 1, "gateway_url": getattr(standin, "gateway_url", standin.url),
+                                     "policy_sync_wait_seconds": 0.01,
                                      "incident_wait_seconds": 0.5, "action_apply_wait_seconds": 2.0, **cfg}))
             for receipt in await applier.process_findings_bundle(bundle):
                 run.receipts[receipt.finding_id] = receipt

@@ -94,6 +94,44 @@ def test_the_matcher_is_given_what_a_replay_sends() -> None:
     assert seen["content_type"] == sample["headers"]["Content-Type"]
 
 
+def test_only_the_gateways_own_deny_counts_as_blocked() -> None:
+    """A deny is the gateway's own answer naming the policy that denied. An application's own 403,
+    or the gateway's answer for another reason, is not one."""
+    answers = {
+        "/denied": (403, {"Sentry-Origin": "sentry", "Sentry-Decision": "deny; policy=po_abc234; revision=3"}),
+        "/app-says-no": (403, {}),
+        "/upstream-down": (502, {"Sentry-Origin": "sentry", "Sentry-Decision": "upstream_unavailable"}),
+        "/forged": (403, {"Sentry-Decision": "deny; policy=po_abc234; revision=3"}),  # the application, pretending
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            status, headers = answers[self.path]
+            self.send_response(status)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        seen = {path: replay_exchange(f"http://127.0.0.1:{server.server_address[1]}", HTTPExchange(method="GET", path=path)) for path in answers}
+    finally:
+        server.shutdown()
+        server.server_close()
+    denied = seen["/denied"]
+    assert denied.blocked_by_sentry and denied.sentry_origin and (denied.denied_by_policy, denied.denied_by_revision) == ("po_abc234", 3)
+    assert denied.sentry_decision == "deny; policy=po_abc234; revision=3" and not denied.vulnerable_signal_matched
+    for path in ("/app-says-no", "/upstream-down", "/forged"):
+        assert not seen[path].blocked_by_sentry and seen[path].denied_by_policy == "", path
+    assert seen["/upstream-down"].sentry_origin and seen["/upstream-down"].sentry_decision == "upstream_unavailable"
+    assert not seen["/app-says-no"].sentry_origin and not seen["/forged"].sentry_origin and seen["/forged"].sentry_decision == ""
+
+
 def test_a_replay_that_gets_no_answer_is_not_a_block() -> None:
     outcome = replay_exchange("http://127.0.0.1:9", HTTPExchange(method="GET", path="/"), timeout=2.0)
     assert not outcome.answered and outcome.transport_error

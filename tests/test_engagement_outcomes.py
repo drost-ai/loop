@@ -199,13 +199,46 @@ def test_a_revision_that_cannot_be_installed_leaves_the_installed_defence_standi
     assert [item.round for item in receipt.validations] == [1]  # nothing new went in, so nothing was attacked again
 
 
+def test_a_deny_by_somebody_elses_policy_does_not_verify_this_patch(tmp_path: Path, sentry_match_bin: str) -> None:
+    with StandIn(sentry_match_bin) as standin:
+        # Before the engagement, somebody else's policy already denies the UNION exploit, and a legitimate request too.
+        theirs = standin.preinstall({"methods": ["GET"], "query": [{"name": "sort", "op": "regex", "value": "UNION|^price_desc$"}]})
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
+                             programs=small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": defence(
+                                 "sqli_items_sort", "G-001", ["F-001", "F-002"], "loop.sqli_items_sort", SORT_SIGNATURE, SORT_SIGNATURE)}),
+                             verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
+    one, two = run.receipts["F-001"], run.receipts["F-002"]
+    # F-001's exploit is denied, but by their policy: nothing was seen of this patch denying it.
+    assert one.final_state == "enforced_unverified" and one.live_check.exploit_replays_blocked == 0
+    assert one.live_check.exploit_replays_blocked_elsewhere == 1 and f"policy={theirs['policy_id']}" in one.notes
+    assert "Before this defence was installed, Sentry already blocked request 0 of F-001's exploit" in one.notes
+    # F-002's exploit is denied by this patch's own policy, which the gateway names in its answer.
+    assert two.final_state == "enforced_verified" and two.live_check.exploit_replays_blocked == 1 and two.action_id == one.action_id
+    assert run.summary["defenses"][0]["policy_id"].startswith("po_") and run.summary["defenses"][0]["policy_id"] != theirs["policy_id"]
+    assert one.sentry_verification == "verified" and one.action_state == "applied"
+    # The legitimate request their policy denies was denied before anything was installed: it is not held against this patch.
+    assert one.live_check.benign_controls == 2 and one.live_check.benign_controls_passed == 1 and one.action_mode == "enforce"
+
+
+def test_sentrys_own_failed_verification_keeps_a_finding_unverified(tmp_path: Path, sentry_match_bin: str) -> None:
+    with StandIn(sentry_match_bin) as standin:
+        standin.verification = "failed"  # Sentry's own probes did not see the patch take effect
+        run = run_engagement(tmp_path, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-001"), shape=ONE_READER,
+                             programs=small_team(("F-001",), {"defenses/sqli_items_sort.json": SIGNATURE}),
+                             verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
+    receipt = run.receipts["F-001"]
+    assert receipt.final_state == "enforced_unverified" and receipt.sentry_verification == "failed"
+    assert "Sentry's own verification of the action failed" in receipt.notes and receipt.live_check.exploit_replays_blocked == 1
+
+
 def test_a_patch_that_blocks_legitimate_use_on_the_wire_is_taken_off(tmp_path: Path, sentry_match_bin: str) -> None:
     called = []
     run, standin = engage(tmp_path, sentry_match_bin, ("F-001",), standin_options={"overblock": True},
                           verifier=lambda proof, round_, _spec, url: called.append(proof.finding_id))
     receipt = run.receipts["F-001"]
     assert receipt.final_state == "rejected_impact" and receipt.action_id == "" and not standin.enforced()
-    assert "Sentry blocked legitimate requests that it let through before: benign:F-001:0" in receipt.notes
+    assert "this patch denied legitimate requests that were let through before: benign:F-001:0" in receipt.notes
     assert receipt.detection_rule_id and set(standin.active_rules()) == {"loop.sqli_items_sort"}  # the rule only detects: it stays
     assert called == []  # nothing is enforced, so there is nothing to attack again
 

@@ -10,8 +10,9 @@ Nothing here is a model. `LoopApplier` takes one findings bundle through:
    place in one step: there is no moment in which the old patch is gone and the new one is not
    there.
 3. A check on the wire. Every request of the bundle that Sentry's matcher says the patch matches
-   is replayed through the gateway and must come back 403 from Sentry. Every benign control is
-   replayed too, and one that Sentry now blocks and did not block before takes the patch off.
+   is replayed through the gateway and must be denied by this patch's own policy, at its current
+   revision: the gateway names the policy in its answer. Every benign control is replayed too,
+   and one that this policy now denies, and nothing denied before, takes the patch off.
 4. Validation. Drost Adversarial attacks every finding that has an enforced patch and returns a
    verdict for each.
 5. Revision. Where a finding was bypassed, the team revises its defence, the revised defence
@@ -19,9 +20,10 @@ Nothing here is a model. `LoopApplier` takes one findings bundle through:
    findings all held are not touched.
 6. A receipt for each finding, which says only what was observed.
 
-A finding is `enforced_verified` when its patch is enforced, its own exploit came back 403 from
-the gateway, and Drost Adversarial returned `shield_held`. A validation that reached no verdict,
-or a replay that got no answer, leaves it `enforced_unverified`. A finding Drost Adversarial
+A finding is `enforced_verified` when its patch is enforced, its own exploit was denied at the
+gateway by that patch's policy, Sentry's own probes did not contradict it, and Drost Adversarial
+returned `shield_held`. A validation that reached no verdict, or a replay that got no answer,
+leaves it `enforced_unverified`. A finding Drost Adversarial
 still gets past after the last round is `enforced_bypassed`: its patch stays in force, because
 it still stops what it stops and may cover findings that held, and the receipt says it is partial.
 """
@@ -117,6 +119,10 @@ class Installed:
     rule_id: str = ""
     action_id: str = ""  # the action in force now; "" when none is
     mode: str = ""  # the mode of that action
+    policy_id: str = ""  # the gateway policy that action installs: a deny names it in its answer
+    policy_revision: int = 0
+    action_state: str = ""  # the action's state on Sentry, as last seen
+    sentry_verification: str = ""  # Sentry's own verification of the action, by its own probes
     preview_id: str = ""
     preview_state: str = ""
     protected_violations: int = 0
@@ -222,9 +228,24 @@ class LoopApplier:
             if engagement is not None:
                 await engagement.close()
 
+        await self._observe(installed)
         receipts = [self._receipt(proof, installed, validations[proof.finding_id], result, failure) for proof in bundle.findings]
         self._write(receipts, installed, validations, result, notes, failure)
         return receipts
+
+    async def _observe(self, installed: dict[str, Installed]) -> None:
+        """Ask Sentry how each action in force stands now: its state, and what Sentry's own probes
+        through the gateway found. It is recorded as Sentry's word, beside what Loop itself saw."""
+        for inst in installed.values():
+            if not inst.action_id:
+                continue
+            try:
+                action = await asyncio.to_thread(self.sentry.get_action, inst.action_id)
+            except Exception as err:  # noqa: BLE001  the receipt says that Sentry was not heard
+                inst.notes.append(f"Sentry could not be asked how action {inst.action_id} stands ({type(err).__name__}: {err}).")
+                continue
+            inst.action_state = str(action.get("state") or "")
+            inst.sentry_verification = str((action.get("verification") or {}).get("state") or "")
 
     def _order(self, defenses: dict[str, Accepted]) -> list[str]:
         """Defences in the order of the bundle's findings, so that a run is the same each time."""
@@ -258,21 +279,26 @@ class LoopApplier:
             log.warning("before anything is installed, Sentry already blocks benign controls: %s", ", ".join(sorted(baseline.blocked)))
         return baseline
 
-    async def _benign_regressions(self) -> tuple[int, int, list[str]]:
-        """Replay every benign control. Returns how many there are, how many passed, and the ones
-        Sentry blocks now and did not block before anything was installed."""
+    async def _benign_regressions(self, inst: Installed | None = None) -> tuple[int, int, list[str], list[str]]:
+        """Replay every benign control. Returns how many there are, how many passed, the ones Sentry
+        denies now and did not before anything was installed, and, of those, the ones it denies by a
+        policy that is not this defence's (`inst`): they are somebody else's doing."""
         controls = self._controls()
-        passed, regressed = 0, []
+        passed, regressed, elsewhere = 0, [], []
         for label, control in controls:
             outcome = await self._replay(control)
             if not outcome.answered:
                 continue
             if outcome.blocked_by_sentry:
-                if label not in self.baseline.blocked:
+                if label in self.baseline.blocked:
+                    continue
+                if inst is not None and inst.policy_id and outcome.denied_by_policy and outcome.denied_by_policy != inst.policy_id:
+                    elsewhere.append(f"{label} (policy {outcome.denied_by_policy})")
+                else:
                     regressed.append(label)
                 continue
             passed += 1
-        return len(controls), passed, regressed
+        return len(controls), passed, regressed, elsewhere
 
     # ------------------------------------------------------------------ installing one defence
 
@@ -309,7 +335,7 @@ class LoopApplier:
             # policy, and no traffic changes. It is an install check, not a soak.
             simulated = await asyncio.to_thread(self._create_action, spec, inst.preview_id, "simulate", f"r{spec.revision}-sim", None)
             simulated_id = str(simulated["action_id"])
-            if not await self._wait_applied(simulated_id):
+            if await self._wait_applied(simulated_id) is None:
                 await self._revoke_action(simulated_id, "the gateway did not take the simulated policy", inst)
                 inst.notes.append("The gateway did not acknowledge the patch in simulate mode, so it was not enforced.")
                 return await self._not_installed(inst, previous, FAILED)
@@ -334,13 +360,15 @@ class LoopApplier:
                 await self._revoke_action(simulated_id, f"revision {spec.revision} of {spec.name} is enforced", inst)
             if previous is not None:
                 await self._retire_rule(previous, inst)
-            if not await self._wait_applied(enforced_id):
+            applied = await self._wait_applied(enforced_id)
+            if applied is None:
                 await self._revoke_action(enforced_id, "the gateway did not take the enforced policy", inst)
                 inst.action_id = inst.mode = ""
                 inst.state = FAILED
                 inst.notes.append("The gateway did not acknowledge the enforced patch, so it was taken off. Nothing blocks for this defence now.")
                 return inst
             inst.state = ENFORCED
+            inst.policy_id, inst.policy_revision = str(applied.get("policy_id") or ""), int(applied.get("policy_revision") or 0)
             await asyncio.sleep(cfg.policy_sync_wait_seconds)
             await self._check_on_the_wire(inst)
         except Exception as err:  # noqa: BLE001  one defence failing must not stop the others
@@ -414,40 +442,72 @@ class LoopApplier:
             await self._revoke_action(renews, f"replaced by {action['action_id']}", inst)
         return str(action["action_id"])
 
+    def _ours(self, outcome: ReplayOutcome, inst: Installed) -> bool:
+        """Whether a request was denied by this defence's own policy, at the revision that is installed.
+        Where Sentry did not name the policy of the action, a deny by Sentry is all that can be asked."""
+        if not outcome.blocked_by_sentry:
+            return False
+        if not inst.policy_id:
+            return True
+        current = not inst.policy_revision or not outcome.denied_by_revision or outcome.denied_by_revision >= inst.policy_revision
+        return outcome.denied_by_policy == inst.policy_id and current
+
+    async def _replay_current(self, exchange: HTTPExchange, inst: Installed) -> ReplayOutcome:
+        """Replay a request, and again for a moment while a gateway still answers with the revision
+        of the policy that this one replaces: what an older revision denies says nothing of the new one."""
+        outcome = await self._replay(exchange)
+        for _again in range(12):
+            older = (outcome.blocked_by_sentry and inst.policy_id and outcome.denied_by_policy == inst.policy_id
+                     and inst.policy_revision and 0 < outcome.denied_by_revision < inst.policy_revision)
+            if not older:
+                break
+            await asyncio.sleep(0.25)
+            outcome = await self._replay(exchange)
+        return outcome
+
     async def _check_on_the_wire(self, inst: Installed) -> None:
         """Replay, through the gateway, the bundle's requests that the matcher says the patch matches,
-        and the benign controls. A benign control that Sentry blocks now, and did not before, takes
-        the patch off."""
+        and the benign controls. A benign control that this defence's policy denies, and that nothing
+        denied before, takes the patch off."""
         spec = inst.spec
-        total, passed, regressed = await self._benign_regressions()
+        total, passed, regressed, elsewhere = await self._benign_regressions(inst)
+        if elsewhere:
+            inst.notes.append("Sentry now denies legitimate requests that it let through before, by a policy that is not this "
+                              "defence's: " + ", ".join(elsewhere) + ".")
         if regressed:
             await self._revoke_action(inst.action_id, "a benign control was blocked under enforcement", inst)
             inst.action_id = inst.mode = ""
             inst.state = REJECTED
-            inst.notes.append("Taken off again: under enforcement Sentry blocked legitimate requests that it let through before: "
+            inst.notes.append("Taken off again: under enforcement this patch denied legitimate requests that were let through before: "
                               + ", ".join(regressed) + ".")
         for finding in spec.finding_ids:
-            sent = blocked = errors = 0
+            sent = blocked = other = errors = 0
             if inst.state == ENFORCED:
                 sequence = self.bundle.finding(finding).exploit_sequence
                 for at in inst.accepted.check.matched.get(finding, []):
-                    outcome = await self._replay(sequence[at])
+                    outcome = await self._replay_current(sequence[at], inst)
                     sent += 1
                     if not outcome.answered:
                         errors += 1
-                    elif outcome.blocked_by_sentry:
+                    elif self._ours(outcome, inst):
                         blocked += 1
+                    elif outcome.blocked_by_sentry:
+                        other += 1
+                        inst.notes.append(f"Request {at} of {finding}'s exploit was denied by Sentry ({outcome.sentry_decision}), but not by "
+                                          f"this defence's policy {inst.policy_id} at revision {inst.policy_revision}: that does not show "
+                                          "that this patch blocks it.")
                     else:
-                        inst.notes.append(f"The gateway let through request {at} of {finding}'s exploit (status {outcome.status}), which "
-                                          "Sentry's matcher says the patch matches.")
-            inst.live[finding] = LiveCheck(exploit_replays=sent, exploit_replays_blocked=blocked, exploit_replay_errors=errors,
-                                           benign_controls=total, benign_controls_passed=passed)
+                        answer = f"Sentry answered {outcome.sentry_decision!r}" if outcome.sentry_origin else "the application answered"
+                        inst.notes.append(f"The gateway did not deny request {at} of {finding}'s exploit (status {outcome.status}; {answer}), "
+                                          "which Sentry's matcher says the patch matches.")
+            inst.live[finding] = LiveCheck(exploit_replays=sent, exploit_replays_blocked=blocked, exploit_replays_blocked_elsewhere=other,
+                                           exploit_replay_errors=errors, benign_controls=total, benign_controls_passed=passed)
         inst.incident_id = await self._wait_for_incident(spec.target_id, spec.detection_rule.rule_name)
 
     async def _confirm_detection(self, inst: Installed) -> None:
         """For a defence that only detects: replay each finding's exploit once and look for the rule's incident."""
         spec = inst.spec
-        total, passed, _regressed = await self._benign_regressions()
+        total, passed, _regressed, _elsewhere = await self._benign_regressions()
         for finding in spec.finding_ids:
             sent = errors = 0
             hits = inst.accepted.check.detected.get(finding, [])
@@ -534,19 +594,19 @@ class LoopApplier:
             await self._revoke_rule(inst.rule_id, reason, inst)
             inst.rule_id = ""
 
-    async def _wait_applied(self, action_id: str) -> bool:
-        """Whether the gateway acknowledged the action's policy in time."""
+    async def _wait_applied(self, action_id: str) -> dict[str, Any] | None:
+        """The action's record once the gateway has acknowledged its policy; None if it did not in time."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.cfg.action_apply_wait_seconds
         while True:
             action = await asyncio.to_thread(self.sentry.get_action, action_id)
             state = action.get("state")
             if state in {"applied", "verified", "verification_failed"}:
-                return True
-            if state in {"denied", "failed", "expired", "reverted", "revoked", "superseded"}:
-                return False
+                return action
+            if state in {"denied", "failed", "expired", "reverted", "revoked", "revoking", "superseded"}:
+                return None
             if loop.time() >= deadline:
-                return False
+                return None
             await asyncio.sleep(0.2)
 
     async def _wait_for_incident(self, target: str, rule_name: str) -> str:
@@ -657,7 +717,12 @@ class LoopApplier:
             elif not replayed:
                 state = STATE_ENFORCED_UNVERIFIED
                 notes.append(f"Drost Adversarial returned shield_held, but of {live.exploit_replays} replay(s) of this finding's own "
-                             f"exploit the gateway answered 403 to {live.exploit_replays_blocked} ({live.exploit_replay_errors} got no answer).")
+                             f"exploit this patch's policy denied {live.exploit_replays_blocked} ({live.exploit_replays_blocked_elsewhere} "
+                             f"were denied by something else, {live.exploit_replay_errors} got no answer).")
+            elif inst.sentry_verification == "failed" or inst.action_state == "verification_failed":
+                state = STATE_ENFORCED_UNVERIFIED
+                notes.append("Drost Adversarial returned shield_held and the finding's own exploit was denied, but Sentry's own "
+                             "verification of the action failed: its probes did not see the patch take effect.")
             else:
                 state = STATE_ENFORCED_VERIFIED
         else:
@@ -668,7 +733,8 @@ class LoopApplier:
         return VerificationReceipt(
             final_state=state, defense_id=spec.defense_id, defense_name=spec.name, defense_revision=spec.revision,
             defense_finding_ids=spec.finding_ids, group_ids=spec.group_ids, patchability_class=spec.patchability_class,
-            detection_rule_id=inst.rule_id, action_id=inst.action_id, action_mode=inst.mode, incident_id=inst.incident_id,
+            detection_rule_id=inst.rule_id, action_id=inst.action_id, action_mode=inst.mode, action_state=inst.action_state,
+            sentry_verification=inst.sentry_verification, incident_id=inst.incident_id,
             impact_preview_id=inst.preview_id, impact_preview_state=inst.preview_state, protected_violations=inst.protected_violations,
             offline_check=inst.accepted.check.offline.get(finding, OfflineCheck()), live_check=live,
             notes=(" ".join(notes) + stopped).strip(), **common)
@@ -692,7 +758,9 @@ class LoopApplier:
             "defenses": [
                 {"name": inst.spec.name, "defense_id": inst.spec.defense_id, "revision": inst.spec.revision, "state": inst.state,
                  "finding_ids": list(inst.spec.finding_ids), "detection_rule_id": inst.rule_id, "action_id": inst.action_id,
-                 "action_mode": inst.mode, "behaviour_digest": inst.spec.behaviour_digest(), "spec": inst.spec.to_dict(), "notes": inst.notes}
+                 "action_mode": inst.mode, "action_state": inst.action_state, "sentry_verification": inst.sentry_verification,
+                 "policy_id": inst.policy_id, "policy_revision": inst.policy_revision,
+                 "behaviour_digest": inst.spec.behaviour_digest(), "spec": inst.spec.to_dict(), "notes": inst.notes}
                 for inst in installed.values()
             ],
             "findings": {receipt.finding_id: {"final_state": receipt.final_state, "receipt_digest": receipt.digest()} for receipt in receipts},

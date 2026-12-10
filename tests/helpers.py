@@ -137,6 +137,7 @@ class StandIn:
         self.overblock = overblock
         # From this many actions on, Sentry admits no more (its rate limit).
         self.refuse_actions_from = refuse_actions_from
+        self.verification = "verified"  # what Sentry's own probes say of an enforced action
         self.rules: list[dict[str, Any]] = []
         self.actions: list[dict[str, Any]] = []
         self.events: list[tuple[str, str]] = []  # what happened to each control, in order: (what, id)
@@ -203,7 +204,9 @@ class StandIn:
             named = ((deny.get("route") or {}).get("path") or {}).get("value")
             if (report.valid and report.results[0].matched) or (self.overblock and named == path):
                 self.requests.append((handler.command, handler.path, 403))
-                return handler._send(403, {"error": "request denied by sentry"}, {"Sentry-Response-Origin": "sentry"})
+                # As the real gateway answers a request a policy denies.
+                return handler._send(403, {"error": "denied", "origin": "sentry"}, {
+                    "Sentry-Origin": "sentry", "Sentry-Decision": f"deny; policy={action['policy_id']}; revision={action['policy_revision']}"})
         status, answer = self.application(handler.command, path, query, handler.headers.get("Cookie") or "")
         self.requests.append((handler.command, handler.path, status))
         handler._send(status, answer)
@@ -282,8 +285,12 @@ class StandIn:
                     return error(404, "not_found", "renewed action not found on this target")
                 if renewed["state"] not in ACTIVE:
                     return error(409, "action_state_conflict", "only an active action can be renewed")
+            # A renewal is the next revision of the renewed action's policy; any other action has a policy of its own.
             action = {"action_id": f"ac_{len(self.actions) + 1:026d}", "mode": body["mode"], "state": "applied", "request": body,
-                      "renews": body.get("renews") or ""}
+                      "renews": body.get("renews") or "",
+                      "policy_id": renewed["policy_id"] if renewed else f"po_{len(self.actions) + 1:026d}",
+                      "policy_revision": renewed["policy_revision"] + 1 if renewed else 1,
+                      "verification": {"state": self.verification if body["mode"] == "enforce" else "not_applicable"}}
             if renewed is not None:  # one step: the old one is superseded as the new one is installed
                 renewed["state"], renewed["superseded_by"] = "superseded", action["action_id"]
                 self.events.append(("action.superseded", renewed["action_id"]))
@@ -300,6 +307,14 @@ class StandIn:
             self.events.append(("action.revoked", action["action_id"]))
             return 200, action
         return error(404, "not_found", path)
+
+    def preinstall(self, deny: dict) -> dict[str, Any]:
+        """An enforced action that was on the target before the engagement, installed by somebody else."""
+        action = {"action_id": f"ac_{len(self.actions) + 1:026d}", "mode": "enforce", "state": "applied", "renews": "",
+                  "request": {"deny": deny, "mode": "enforce", "external_finding_id": "somebody-elses"},
+                  "policy_id": f"po_{len(self.actions) + 1:026d}", "policy_revision": 1, "verification": {"state": "verified"}}
+        self.actions.append(action)
+        return action
 
     # ------------------------------------------------------------------ what a test asks of it
 

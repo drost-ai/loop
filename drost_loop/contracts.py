@@ -779,7 +779,8 @@ class LiveCheck:
     """What the gateway did when Loop replayed the bundle's own requests through it."""
 
     exploit_replays: int = 0  # exchanges replayed: the ones the matcher says the patch matches
-    exploit_replays_blocked: int = 0  # answered 403 by Sentry
+    exploit_replays_blocked: int = 0  # denied by this defence's own policy, at its current revision
+    exploit_replays_blocked_elsewhere: int = 0  # denied by Sentry, but by another policy or an older revision
     exploit_replay_errors: int = 0  # no answer at all: not counted as blocked
     benign_controls: int = 0
     benign_controls_passed: int = 0
@@ -790,8 +791,9 @@ class VerificationReceipt:
     """drost.loop.verification-receipt.v2 — how one finding stands, and on what evidence.
 
     `final_state` says only what was observed. A finding is `enforced_verified` when its patch
-    is enforced, its own exploit was answered 403 by the gateway, and Drost Adversarial returned
-    `shield_held`. Anything less has its own state.
+    is enforced, its own exploit was denied at the gateway by this patch's policy, Sentry's own
+    probes did not contradict that, and Drost Adversarial returned `shield_held`. Anything less
+    has its own state.
     """
 
     loop_run_id: str
@@ -810,6 +812,10 @@ class VerificationReceipt:
     detection_rule_id: str = ""
     action_id: str = ""  # the action that is in force for this finding now; empty when none is
     action_mode: str = ""  # enforce | simulate | ""
+    action_state: str = ""  # that action's state on Sentry when the receipt was written
+    # Sentry's own verification of that action, by its own probes through the gateway:
+    # verified | failed | pending | not_applicable, or "" when it did not say.
+    sentry_verification: str = ""
     incident_id: str = ""
     impact_preview_id: str = ""
     impact_preview_state: str = ""  # sufficient | insufficient | stale: Sentry's own traffic baseline
@@ -845,6 +851,8 @@ class VerificationReceipt:
             "detection_rule_id": self.detection_rule_id,
             "action_id": self.action_id,
             "action_mode": self.action_mode,
+            "action_state": self.action_state,
+            "sentry_verification": self.sentry_verification,
             "incident_id": self.incident_id,
             "impact_preview_id": self.impact_preview_id,
             "impact_preview_state": self.impact_preview_state,

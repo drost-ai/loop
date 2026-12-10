@@ -115,7 +115,7 @@ And of the set: every finding is covered by a defence that passes, or is listed 
 
 It fails closed. `sentry-match` must be present, must answer, and must report that it reads exact request bytes (`sentry-match -features`); otherwise the run stops before any model is asked anything. Requests are given to it with their bodies as bytes, so a binary upload is matched as the gateway would see it. Its report says, for each request, the matcher's outcome and why a clause could not be decided (`body:invalid_utf8`, `body:over_budget`, `query:...`).
 
-What it proves is bounded. It tests a defence against the requests in the bundle. It does not show that a patch stops every variant of the attack, or spares every legitimate request the application receives.
+What it proves is bounded. It tests a defence against the requests in the bundle. It does not show that a patch stops every variant of the attack, or spares every legitimate request the application receives. In `hit_only` mode Sentry has no traffic baseline to say what share of real traffic a patch touches, so the bundle's benign controls, the operator's labelled samples and the protected scope are all that stand for legitimate use.
 
 ---
 
@@ -132,7 +132,9 @@ What it proves is bounded. It tests a defence against the requests in the bundle
 3. Sentry's impact preview. Protected scope or an operator-labelled benign request in it refuses the patch (`rejected_impact`).
 4. The patch in `simulate` mode. This checks that Sentry admits the action under the grant and that the gateway takes the policy; it changes no traffic and is not a soak. With `desired_mode: simulate` the defence stops here (`simulated_only`).
 5. Enforcement, as a renewal (`renews`) of the simulated action: the next revision of the same policy, in one step.
-6. A check on the wire. Every request of the covered findings' exploit sequences that the matcher says the patch matches is replayed and must come back 403 from Sentry. Every benign control is replayed; one that Sentry blocks now and did not block before takes the patch off again (`rejected_impact`).
+6. A check on the wire. Every request of the covered findings' exploit sequences that the matcher says the patch matches is replayed and must be denied by this patch's own policy, at its current revision. The gateway says which policy denied: its own answers carry `Sentry-Origin: sentry` and `Sentry-Decision: deny; policy=<id>; revision=<n>`. A 403 without them is the application's own and counts for nothing, and a deny by another policy is recorded as that. Every benign control is replayed; one that this patch's policy denies, and that nothing denied before, takes the patch off again (`rejected_impact`).
+
+When the receipts are written, Sentry is asked how each action stands: its state, and the result of Sentry's own verification probes through the gateway. That is recorded as Sentry's word (`sentry_verification`), beside what Loop saw.
 
 **Validation.** For every finding with an enforced patch, Drost Adversarial is asked to attack it again (`run_bypass_verification`) and returns a `BypassVerdict`. The verdicts of a round are a `ValidationReport`.
 
@@ -144,8 +146,8 @@ What it proves is bounded. It tests a defence against the requests in the bundle
 
 | State | What was observed |
 |---|---|
-| `enforced_verified` | The patch is enforced, the finding's own exploit came back 403 from the gateway, and Drost Adversarial returned `shield_held`. |
-| `enforced_unverified` | The patch is enforced. Its validation reached no verdict (`inconclusive`, no answer, or no controller configured), or the gateway did not answer 403 to every replay. |
+| `enforced_verified` | The patch is enforced, the finding's own exploit was denied at the gateway by this patch's policy, Sentry's own verification did not fail, and Drost Adversarial returned `shield_held`. |
+| `enforced_unverified` | The patch is enforced. Its validation reached no verdict (`inconclusive`, no answer, or no controller configured), or the patch's policy did not deny every replay (another policy did, or there was no answer), or Sentry's own verification failed. |
 | `enforced_bypassed` | The patch is enforced and partial: after the last round Drost Adversarial still gets past it. |
 | `simulated_only` | The patch is installed in simulate mode, as configured. It changes no traffic. |
 | `detect_only` | A detection rule only. Nothing blocks. |
@@ -179,7 +181,7 @@ An HTTP exchange is `method`, `path`, `raw_query` or a `query` map, `headers`, `
 
 **`drost.loop.validation-report.v1` (`ValidationReport`)**: `engagement_id`, `target_id`, `round`, and for each finding its `verdict` (a bypass verdict, or `not_validated` with the reason), `defense_name`, `variants_tested`, `technique_summary`, `winning_bypass_sequence`, `attempt_id`.
 
-**`drost.loop.verification-receipt.v2` (`VerificationReceipt`)**: `loop_run_id`, `engagement_id`, `finding_id`, `proof_digest`, `target_id`, `final_state`, `defense_id`, `defense_name`, `defense_revision`, `defense_finding_ids`, `group_ids`, `patchability_class`, `detection_rule_id`, `action_id` and `action_mode` (the action in force now), `incident_id`, `impact_preview_id`, `impact_preview_state`, `protected_violations`, `offline_check` (what the matcher said), `live_check` (what the gateway did), `validations` (one for each round), `synthesizer_model_calls`, `notes`, `completed_at`.
+**`drost.loop.verification-receipt.v2` (`VerificationReceipt`)**: `loop_run_id`, `engagement_id`, `finding_id`, `proof_digest`, `target_id`, `final_state`, `defense_id`, `defense_name`, `defense_revision`, `defense_finding_ids`, `group_ids`, `patchability_class`, `detection_rule_id`, `action_id`, `action_mode` and `action_state` (the action in force now), `sentry_verification` (Sentry's own probes), `incident_id`, `impact_preview_id`, `impact_preview_state`, `protected_violations`, `offline_check` (what the matcher said), `live_check` (what the gateway did), `validations` (one for each round), `synthesizer_model_calls`, `notes`, `completed_at`.
 
 ### 6.3 `drost.loop.sealed-envelope.v1` (`envelope.py`)
 
@@ -198,6 +200,9 @@ Drost Loop pairs with [Drost Sentry](https://github.com/drost-ai/sentry) configu
 - **Pre-forward evaluation** of `gateway.request_deny` actions and custom detection rules, including bounded request-body inspection (`payload_bytes.v1`), without writing routine traffic to disk.
 - **Route shapes** (`GET /v1/targets/{target}/route-shapes`): methods, canonical paths, status distribution and the names of query parameters. Never a value.
 - **`renews`** on an action request: the next revision of the same policy, which may change the mode and the predicate, with the renewed action superseded in the same step.
+- **The gateway's own account of a deny**: `Sentry-Origin: sentry` and `Sentry-Decision: deny; policy=<id>; revision=<n>` on the response, and `policy_id` and `policy_revision` on the action.
+- **An impact preview that leaves `hit_only` records out of its baseline.** A `hit_only` gateway records only what a control matched, so those records are not a traffic sample. A Sentry from before that change counts them: once a few attacks have been recorded, a patch that matches them is refused with `impact_limit_exceeded`, which stops a revision from being installed.
+- **A grant and a target that allow acting without a baseline.** In `hit_only` mode every enforced patch has unknown impact. The grant needs `on_insufficient_baseline: allow`, and the target's `limits.max_unknown_impact_controls` must be at least the number of patches kept in force at once, plus one while a revision is being installed.
 - **`sentry-match`** (`cmd/sentry-match`) with `-features` reporting `body_base64`, `conditions`, `indeterminate_reason` and `query_map_encoding`: Sentry's compiler, canonicaliser and matcher, taking a sample's body as exact bytes and saying why a clause could not be decided.
 
 Sentry's predicates do not parse request bodies and have no negation. A defence for a payload inside a multipart or JSON body matches bytes of the whole body, and a constraint on what a field may be is written as a search for what it may not contain. The Synthesizer's instructions say so ([team/prompts/sentry.md](drost_loop/team/prompts/sentry.md)).
