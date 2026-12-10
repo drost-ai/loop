@@ -67,6 +67,32 @@ def test_the_project_folder_carries_exact_bytes_and_is_the_synthesizers_alone(tm
         os.mkdir(project.folder)
 
 
+# ---------------------------------------------------------------------------- the instructions
+
+
+def test_every_name_in_the_instructions_is_filled_and_nothing_put_in_is_read_again() -> None:
+    import re
+
+    from drost_loop.team import pipeline
+
+    places = Places()
+
+    def system(template: str, **values) -> str:
+        return pipeline.fill(pipeline.fill(template, SENTRY=pipeline.SENTRY), project=places.project, team=places.team, work=places.work,
+                             output=places.output, **values)
+
+    position = pipeline.fill(pipeline.POSITIONS["builder"], cap=6, first=1, before=2)
+    rendered = [system(pipeline.READER, N=1, **pipeline.readers_in_words(2)), system(pipeline.READER_ROUND_2, N=2, **pipeline.readers_in_words(3)),
+                system(pipeline.ENGINEER, K=3, POSITION=position, concurrent=3, readers="two readers", calls=48, warn=40)]
+    rendered += [pipeline.fill(text, cap=6, first=1, before=2, done=4, follows=pipeline.FOLLOWS[True]) for text in pipeline.POSITIONS.values()]
+    for text in rendered:
+        assert re.findall(r"\{[A-Za-z_][A-Za-z0-9_]*\}", text) == [], text[:80]
+    # The gateway's grammar is in both sets of instructions, with its braces as they are.
+    assert '"max_inspect_bytes": 16384' in rendered[0] and "`{0,200}`" in rendered[2] and "project/grounding/limits.json" in rendered[2]
+    # What is put in is not read for names: text from a finding cannot pick up a value meant for the instructions.
+    assert pipeline.fill("{a} {b}", a="{b}", b="x") == "{b} x"
+
+
 # ---------------------------------------------------------------------------- the readers' rows
 
 

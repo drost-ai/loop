@@ -26,7 +26,7 @@ This prompt describes the first round. When it is over, a message will open the 
 
 ## Rules that keep the first round independent
 
-- Read only the project folder, your own scratch folder and your own rows file. Do not open anything else under `{team}`: not another reader's rows or scratch folder. The {OTHERS} are at work on this machine at the same time, and reading their work would spoil the test.
+- Read only the project folder, your own scratch folder and your own rows file. Do not open anything else under `{team}`: not another reader's rows or scratch folder. Other readers are at work on this machine at the same time, and reading their work would spoil the test.
 - Work from the project's files only.
 
 {SENTRY}
