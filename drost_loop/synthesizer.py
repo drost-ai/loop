@@ -32,7 +32,7 @@ from typing import Any
 from tess_core import SessionOptions, ToolDefinition, start_runtime
 
 from .contracts import DefenseSpec, FindingsBundle, FindingValidation, HTTPExchange, ValidationReport
-from .matcher import Matcher
+from .matcher import Matcher, same_matcher
 from .sentry_client import SentryClient
 from .team.checks import DefenseCheck, OutputCheck, defense_id, judge, left_open
 from .team.pipeline import Shape, Team
@@ -342,6 +342,8 @@ class SynthesizerEngine:
         if self._provider_override is None and auth_path is not None and not auth_path.exists():
             raise FileNotFoundError(f"Provider authentication file not found at {auth_path}")
         self.matcher.check_available()  # before any model is asked anything: nothing can be decided without it
+        if version := getattr(self.matcher, "version", ""):  # and nothing is decided with a matcher that is not the gateway's
+            same_matcher(version, await asyncio.to_thread(self.sentry.capabilities))
         self.runtime = await start_runtime(
             str(settings.state_dir / "tess-runtime"),
             cwd=str(settings.state_dir / "tess-scratch"),

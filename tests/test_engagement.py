@@ -49,12 +49,15 @@ def body(**clause: Any) -> dict:
 UPLOAD_PATTERN = {**UPLOAD, "body": body(pattern="pg_sleep", on_indeterminate="pass")}
 # A rule that sees the description in either encoding and raises nothing on what it cannot decide.
 UPLOAD_DETECT = {**UPLOAD, "body": body(multipart=[DESCRIPTION], form=[DESCRIPTION], on_indeterminate="pass")}
-# The description held to one rule in both encodings of a form. What it cannot decide it denies,
-# which is every upload larger than the inspection limit: the defence says so.
+# The description held to one rule in both encodings of a form. The gateway decides a named part of
+# an upload of any size, so this denies what it cannot decide and costs legitimate use nothing.
 UPLOAD_FIELD = {**UPLOAD, "body": body(multipart=[DESCRIPTION], form=[DESCRIPTION], on_indeterminate="deny")}
+# The same text searched for in the body's bytes. A search cannot be decided beyond the inspection
+# limit, so what it cannot decide it denies, which is every larger upload: the defence says so.
+UPLOAD_LITERAL = {**UPLOAD, "body": body(literals=[{"text": "pg_sleep", "ascii_case_insensitive": True}], on_indeterminate="deny")}
 UPLOAD_COST = [{"denies": "uploads larger than 65536 bytes", "samples": ["benign-large:F-003:0"],
-                "reason": "The gateway cannot decide an upload beyond its inspection limit, and letting undecided uploads pass would let the "
-                          "payload through behind a large file."}]
+                "reason": "The text is searched for in the bytes the gateway inspects, which it cannot do beyond its limit, and letting "
+                          "undecided uploads pass would let the payload through behind a large file."}]
 INVOICES = {"methods": ["GET"], "route": {"path": {"op": "prefix", "value": "/api/invoices/"}}}
 COMMENT_SPLIT = HTTPExchange(method="GET", path="/api/items", raw_query="sort=name%27/**/UNION/**/SELECT/**/sqlite_version()--",
                              expected_status=200, expected_body_contains="3.45.1")
@@ -209,19 +212,22 @@ def engineer(seen: dict[str, Any]) -> Program:
             changed = yield ("edit_file", {"path": "output/defenses/sqli_upload_description.json", "old_string": '"pattern": "pg_sleep"',
                                            "new_string": '"pattern": "pg_sleep\\\\("'})
             assert changed.startswith("replaced 1 occurrence(s)")
-            # Then the description as a field, denying what cannot be decided. That denies every upload
-            # past the inspection limit, a legitimate request the check makes and the bundle did not.
+            # Then the text as a literal, denying what cannot be decided. That denies every upload past
+            # the inspection limit, a legitimate request the check makes and the bundle did not.
             yield ("write_file", {"path": "output/defenses/sqli_upload_description.json",
-                                  "content": defence("sqli_upload_description", group, findings, "loop.sqli_upload_description", detect, UPLOAD_FIELD)})
+                                  "content": defence("sqli_upload_description", group, findings, "loop.sqli_upload_description", detect, UPLOAD_LITERAL)})
             seen["upload_costly"] = yield ("check_defenses", {})
             assert "benign-large:F-003:0: indeterminate (body:over_budget)" in seen["upload_costly"] and "availability_costs" in seen["upload_costly"]
-            # It cannot be closed without that with this gateway: the cost is declared, for the operator to accept.
+            # A cost the patch does not have is not declared to be on the safe side: it would keep the patch waiting for nothing.
             yield ("write_file", {"path": "output/defenses/sqli_upload_description.json",
-                                  "content": defence("sqli_upload_description", group, findings, "loop.sqli_upload_description", detect, UPLOAD_FIELD,
-                                                     costs=UPLOAD_COST, assumptions=["Legitimate uploads are at most 65536 bytes, or the operator accepts that larger ones are denied."])})
+                                  "content": defence("sqli_upload_description", group, findings, "loop.sqli_upload_description", detect, UPLOAD_FIELD, costs=UPLOAD_COST)})
+            seen["upload_idle_cost"] = yield ("check_defenses", {})
+            assert "which the patch does not deny" in seen["upload_idle_cost"]
+            # The field itself, in both encodings: the gateway decides it whatever the size of the file beside it.
+            yield ("write_file", {"path": "output/defenses/sqli_upload_description.json",
+                                  "content": defence("sqli_upload_description", group, findings, "loop.sqli_upload_description", detect, UPLOAD_FIELD)})
             report = yield ("check_defenses", {})
-            assert "defence `sqli_upload_description` (output/defenses/sqli_upload_description.json): passes" in report
-            assert "declared cost: denies uploads larger than 65536 bytes (benign-large:F-003:0)" in report
+            assert "defence `sqli_upload_description` (output/defenses/sqli_upload_description.json): passes" in report and "declared cost" not in report
             yield ("team_post", {"kind": "finding", "text": "An upload's body is not valid UTF-8: a body pattern cannot decide it. Name the field."})
         else:
             assert findings == ["F-004"]
@@ -327,8 +333,7 @@ def test_an_engagement_from_findings_to_validated_defences(tmp_path: Path, sentr
                 variants_tested_count=9, blocked_examples=(), winning_bypass_sequence=(COMMENT_SPLIT,) if bypassed else (),
                 bypass_technique_summary="SQL comments in place of spaces get past the UNION SELECT signature." if bypassed else "Every variant was denied.")
 
-        # The operator has accepted, in advance, that a patch may deny what its defence declares.
-        done = run_engagement(tmp_path, standin, sentry_match_bin, bundle, verifier=verifier, accept_availability_costs=True)
+        done = run_engagement(tmp_path, standin, sentry_match_bin, bundle, verifier=verifier)
         done.verdicts, done.live = run.verdicts, run.live
         run = done
 
@@ -357,8 +362,9 @@ def test_an_engagement_from_findings_to_validated_defences(tmp_path: Path, sentr
         assert ("no virtual patch of the defences that list F-003 matches any request of its exploit sequence (POST /api/upload): "
                 "exploit:F-003:0: no_match (body:invalid_utf8)") in run.seen["upload_refused"]
         assert "on_indeterminate let the request pass" in run.seen["upload_refused"]
-        # And it refused a patch that denies a legitimate upload the bundle did not carry, until the defence declared it.
+        # And it refused a patch that denies a legitimate upload the bundle did not carry, and a cost the patch does not have.
         assert "virtual_patch.predicate would deny 1 legitimate request(s): benign-large:F-003:0" in run.seen["upload_costly"]
+        assert "availability_costs names ['benign-large:F-003:0'], which the patch does not deny" in run.seen["upload_idle_cost"]
         assert "RESULT: the output passes. 3 of 3 defences pass; 4 of 4 findings are covered" in run.seen["last_reports"][0]
         # No session was offered anything but its own tools.
         offered = {step["tool"] for step in run.trace if step["step"] == "tool_call"}
@@ -411,11 +417,10 @@ def test_an_engagement_from_findings_to_validated_defences(tmp_path: Path, sentr
         assert one.offline_check.exploit_exchanges_matched == 1 and one.offline_check.benign_controls_matched == 0
         assert one.impact_preview_state == "insufficient" and one.proof_digest == bundle.finding("F-001").digest()
         assert three.defense_revision == 1 and [item.verdict for item in three.validations] == ["shield_held"] and three.action_mode == "enforce"
-        # The upload patch denies what its defence declared, and the receipt carries that with the state: what it
-        # costs, that the operator accepted it, what the team assumed, and what stood for legitimate use.
-        assert three.availability_costs == ({**UPLOAD_COST[0], "defense": "sqli_upload_description"},) and three.costs_accepted is True
-        assert three.assumptions == ("Legitimate uploads are at most 65536 bytes, or the operator accepts that larger ones are denied.",)
-        assert three.offline_check.benign_controls == 5 and three.offline_check.benign_controls_matched == 1
+        # The upload patch names the field, so it costs legitimate use nothing: the upload grown to twice the
+        # inspection limit is among what it was tested against, and it denies none of it.
+        assert three.availability_costs == () and three.costs_accepted is False
+        assert three.offline_check.benign_controls == 5 and three.offline_check.benign_controls_matched == 0
         assert three.legitimate_requests_tested == 5 and three.largest_legitimate_body_bytes == 2 * 65536 + 1
         assert three.live_check.benign_controls == three.live_check.benign_controls_passed == 4  # the bundle's own controls, on the wire
         assert one.availability_costs == () and one.costs_accepted is False and one.residuals == () and one.cautions == ()

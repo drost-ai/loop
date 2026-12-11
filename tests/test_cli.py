@@ -16,7 +16,7 @@ from drost_loop.synthesizer import SynthesizerEngine
 from drost_loop.workbench import serve as serve_workbench
 
 from .helpers import GRANT_ID, StandIn, shop_bundle
-from .test_engagement import UPLOAD_COST, UPLOAD_DETECT, UPLOAD_FIELD, defence
+from .test_engagement import UPLOAD_COST, UPLOAD_DETECT, UPLOAD_LITERAL, defence
 from .test_engagement_outcomes import SIGNATURE, only, small_team
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -142,7 +142,7 @@ def test_what_the_operator_supplies_reaches_the_team_and_the_check(tmp_path: Pat
 
 def test_accept_enforces_a_patch_that_waited_and_renew_extends_it(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
-    costly = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+    costly = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_LITERAL, costs=UPLOAD_COST)
     scripted(monkeypatch, small_team(("F-003",), {"defenses/sqli_upload_description.json": costly}))
     with StandIn(sentry_match_bin) as standin, workbench(tmp_path / "cases") as socket_path:
         bundle = tmp_path / "findings-bundle.json"

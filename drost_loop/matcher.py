@@ -25,6 +25,7 @@ REQUIRED_FEATURES = (
     "body_form",
     "body_json",
     "body_multipart",
+    "body_stream",
     "conditions",
     "field_length",
     "field_negation",
@@ -80,6 +81,7 @@ class SentryMatcher:
                  timeout: float = 60.0) -> None:
         self.binary, self.max_inspect_bytes, self.timeout = binary, int(max_inspect_bytes), timeout
         self._checked = False
+        self.version = ""  # the body matcher this build implements, once checked
 
     def _run(self, args: list[str]) -> tuple[int, dict[str, Any]]:
         try:
@@ -109,6 +111,9 @@ class SentryMatcher:
                 "Build it from a Sentry that has `sentry-match -features`.")
         if missing := [feature for feature in REQUIRED_FEATURES if feature not in features]:
             raise MatcherUnavailable(f"sentry-match at {self.binary!r} lacks {missing}: build it from a newer Sentry")
+        if not isinstance(report.get("matcher"), str) or not report["matcher"]:
+            raise MatcherUnavailable(f"sentry-match at {self.binary!r} does not say which body matcher it implements: build it from a newer Sentry")
+        self.version = report["matcher"]
         self._checked = True
 
     def evaluate_sync(self, predicate: dict[str, Any], samples: list[dict[str, Any]], *, target: str) -> MatchReport:
@@ -148,3 +153,28 @@ class SentryMatcher:
 
     async def evaluate(self, predicate: dict[str, Any], samples: list[dict[str, Any]], *, target: str) -> MatchReport:
         return await asyncio.to_thread(self.evaluate_sync, predicate, samples, target=target)
+
+
+def platform_matcher(capabilities: Any) -> str:
+    """The body matcher a Sentry platform says it compiles clauses for: "" if it does not say."""
+    for action in (capabilities.get("actions") or []) if isinstance(capabilities, dict) else []:
+        body = action.get("body") if isinstance(action, dict) else None
+        if isinstance(body, dict) and isinstance(body.get("matcher"), str) and body["matcher"]:
+            return body["matcher"]
+    return ""
+
+
+def same_matcher(mine: str, capabilities: Any) -> None:
+    """Refuse to decide with a matcher that is not the one the target's Sentry decides with.
+
+    Loop's check is Sentry's own matcher, built into Loop's image. It says what the gateway will do
+    only if the two are the same version: a gateway that decides an upload longer than the
+    inspection limit part by part, and a matcher that calls every such upload undecided, disagree
+    about whether a patch denies legitimate use."""
+    theirs = platform_matcher(capabilities)
+    if not theirs:
+        raise MatcherUnavailable("the target's Sentry does not say which body matcher it implements (GET /v1/capabilities): it is older than "
+                                 "this Loop's sentry-match, and Loop's check would not say what its gateway does")
+    if mine and theirs != mine:
+        raise MatcherUnavailable(f"the target's Sentry decides request bodies with {theirs}, and this Loop's sentry-match implements {mine}: "
+                                 "Loop's check would not say what the gateway does. Build Loop's sentry-match from the Sentry that is deployed.")

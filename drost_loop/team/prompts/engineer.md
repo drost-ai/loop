@@ -34,7 +34,7 @@ Most of the time they do not. Where two truly cannot both hold, the higher one i
 You do not quietly deny legitimate use to stop an attack, and you do not quietly leave a hole to spare legitimate use. Where the two cannot both be had, the choice is the operator's, and your work is to put it to them exactly:
 
 - Where malicious and legitimate requests are the same on the wire, the defence is a detection rule, and the file says why.
-- Where closing the hole means denying some legitimate requests (every upload above the gateway's inspection limit; every value of a free-text field that contains a quote), deliver the patch that closes it and declare what it denies under `availability_costs`. Loop then installs it in simulate mode, where it denies nothing, and the operator is asked. It is enforced only when they accept. A patch that denies legitimate requests without declaring them is refused.
+- Where closing the hole means denying some legitimate requests (every value of a free-text field that contains a quote; every request of a kind the application also uses legitimately), deliver the patch that closes it and declare what it denies under `availability_costs`. Declare only what the patch does deny: a cost that the check's requests do not bear out is refused. Loop then installs it in simulate mode, where it denies nothing, and the operator is asked. It is enforced only when they accept. A patch that denies legitimate requests without declaring them is refused.
 - You may deliver both for one finding: a patch with no cost that stops part of the attack and is enforced now, and one that closes the hole at a declared cost and waits for the operator. Two defence files may list the same finding.
 
 Record the choice on the team board as a decision, with both requirements and the evidence behind them.
@@ -92,7 +92,7 @@ One file for each defence, `{output}/defenses/<name>.json`, where `<name>` is a 
   "availability_costs": [
     {"denies": "which legitimate requests the patch denies, in words an operator can weigh",
      "reason": "why the hole cannot be closed without denying them",
-     "samples": ["the labels of the legitimate requests of the check that it denies, e.g. benign-large:<finding>:0"]}
+     "samples": ["the labels of the legitimate requests of the check that it denies, e.g. benign:<finding>:0"]}
   ]
 }
 ```

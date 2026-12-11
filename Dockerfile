@@ -51,6 +51,7 @@ RUN chmod 0755 /usr/local/bin/sentry-match \
     && /usr/local/bin/sentry-match -features | grep -q '"body_base64"' \
     && /usr/local/bin/sentry-match -features | grep -q '"body_multipart"' \
     && /usr/local/bin/sentry-match -features | grep -q '"body_form"' \
+    && /usr/local/bin/sentry-match -features | grep -q '"body_stream"' \
     && /usr/local/bin/sentry-match -features | grep -q '"field_length"' \
     && /usr/local/bin/sentry-match -features | grep -q '"field_negation"'
 COPY providers.yaml /etc/drost-loop/providers.yaml

@@ -355,7 +355,10 @@ async def judge(check: DefenseCheck, ctx: Context) -> None:
                                       "A cost with no sample of the check has an empty `samples`.")
             check.costs_matched = sorted(label for label in declared if label in stops)
             if idle := sorted(label for label in declared & labels if label not in stops):
-                check.notes.append(f"availability_costs names {idle[:8]}, which the patch does not deny.")
+                # A cost keeps a patch in simulate mode until the operator has accepted it. One the patch does not have
+                # would keep it there for nothing.
+                check.problems.append(f"availability_costs names {idle[:8]}, which the patch does not deny. Take them out: a patch waits "
+                                      "for the operator only for what it does deny.")
     elif spec.availability_costs:
         check.problems.append("availability_costs are what a virtual patch denies: this defence has none")
 

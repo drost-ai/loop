@@ -50,7 +50,7 @@ Drost Loop uses **verified exploit proofs** as the input for **route- and carrie
 ### What it does not do
 
 - It does not make free text safe for free. Where a field legitimately holds prose, a pattern that describes attacks is a list, and a red team with several rounds writes the attack another way. What closes the class denies some legitimate text (every value with a quote in it, say). Loop puts that to the operator; it does not decide it.
-- It does not decide a body beyond Sentry's inspection limit (64 KiB by default, 1 MiB at most). On an upload route a patch either denies larger uploads, which the operator must accept, or the defence only detects.
+- It does not search a body beyond Sentry's inspection limit (64 KiB by default, 1 MiB at most). A named field of an upload is decided whatever the upload's size; a literal or a pattern over the body's bytes, and a JSON or form body, are not, and a patch that relies on one either denies larger bodies, which the operator must accept, or is refused.
 - It does not prove a patch harmless. A defence is tested against the bundle's legitimate requests, what the operator supplied, and the requests Loop makes from them. In Sentry's `hit_only` mode there is no stored traffic baseline. Every receipt says how many legitimate requests stood for legitimate use, and how large the largest was.
 - It does not keep a patch alive. A patch has a lifetime (`duration_seconds`) and then expires. Loop renews it while an engagement runs; afterwards `drost-loop renew` does, when it is run. Loop does not know when the application's source code has been fixed.
 
@@ -100,7 +100,7 @@ docker compose run --rm synthesizer \
   --findings-json /run/loop-secrets/findings-bundle.json
 ```
 
-The image builds `sentry-match` from Sentry (`SENTRY_REF`) and the build fails if it lacks what Loop relies on: exact request bytes, structured body fields, form bodies and field lengths. When paired with a Drost Adversarial validation controller over mTLS, pass `--discover` (or `--remote-attempt-dir <dir>`) to run discovery first; with a controller configured, every enforced patch is attacked again. Without one, patches are installed and reported `enforced_unverified`.
+The image builds `sentry-match` from Sentry (`SENTRY_REF`) and the build fails if it lacks what Loop relies on: exact request bytes, structured body fields, form bodies, field lengths and long uploads decided part by part. Build it from the Sentry that is deployed: a run stops if the target's Sentry decides bodies with another matcher than the image's. When paired with a Drost Adversarial validation controller over mTLS, pass `--discover` (or `--remote-attempt-dir <dir>`) to run discovery first; with a controller configured, every enforced patch is attacked again. Without one, patches are installed and reported `enforced_unverified`.
 
 What a run leaves under `state_dir`: `receipts/` (one sealed receipt per finding and one summary of the engagement), `runs/` (the run's checkpoint), `traces/` (what every member of the team did, in order) and `boards/` (the SQLite team board).
 

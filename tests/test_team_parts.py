@@ -262,6 +262,8 @@ DESCRIPTION = {"name": "description", "op": "contains", "value": "pg_sleep"}
 # The description as a field, in both encodings of a form: what cannot be decided is denied.
 FIELD = body(multipart=[DESCRIPTION], form=[DESCRIPTION], on_indeterminate="deny")
 WATCH = body(multipart=[DESCRIPTION], form=[DESCRIPTION], on_indeterminate="pass")
+# The same text searched for in the body's bytes, which cannot be decided beyond the inspection limit.
+LITERAL = body(literals=[{"text": "pg_sleep", "ascii_case_insensitive": True}], on_indeterminate="deny")
 LARGE = {"availability_costs": [{"denies": "uploads larger than 65536 bytes", "reason": "the gateway cannot decide them", "samples": ["benign-large:F-003:0"]}]}
 
 
@@ -289,7 +291,7 @@ def test_the_check_passes_a_whole_set_and_says_what_each_defence_matches(tmp_pat
     check = checked(project, matcher, {
         "defenses/sqli_items_sort.json": defence_file("sqli_items_sort", ["F-001", "F-002"], patch=SORT_SHAPE, detection=SORT_SHAPE,
                                                       assumptions=["sort is a column name"], bypass_resistance_notes=["any quote or space"]),
-        "defenses/sqli_upload_description.json": defence_file("sqli_upload_description", ["F-003"], patch=FIELD, detection=WATCH, **LARGE),
+        "defenses/sqli_upload_description.json": defence_file("sqli_upload_description", ["F-003"], patch=FIELD, detection=WATCH),
         "defenses/idor_invoices.json": defence_file("idor_invoices", ["F-004"], patch=None, detection=INVOICES, cls="detect_only_logic"),
     }, preview=preview)
     assert check.ok, check.report()
@@ -306,15 +308,24 @@ def test_the_check_passes_a_whole_set_and_says_what_each_defence_matches(tmp_pat
     assert len(seen) == 2 and any("baseline is insufficient" in note for note in sort.notes)  # Sentry is asked only about patches
     report = check.report()
     assert "RESULT: the output passes. 3 of 3 defences pass; 4 of 4 findings are covered" in report
-    # The upload patch stops the attack as it was sent, behind a large file, and in the other form encoding. It
-    # denies the large legitimate upload, which its defence declares: that is the operator's to accept.
+    # The upload patch names the field. It stops the attack as it was sent, in the other form encoding, and behind a
+    # file larger than the inspection limit, where the gateway finds the field as the upload arrives. And it spares
+    # the legitimate upload grown to twice that limit: it costs legitimate use nothing.
     upload = by_name["sqli_upload_description"]
-    assert {"exploit:F-003:0", "exploit-padded:F-003:0", "exploit-as-form:F-003:0", "benign-large:F-003:0"} == set(upload.stops)
-    assert upload.stops["exploit-padded:F-003:0"].reasons == ("body:over_budget",) and upload.costs_matched == ["benign-large:F-003:0"]
-    assert upload.offline["F-003"].benign_controls_matched == 1 and upload.spec.availability_costs[0].denies == "uploads larger than 65536 bytes"
-    assert "declared cost: denies uploads larger than 65536 bytes (benign-large:F-003:0)" in report
-    assert "is installed in simulate mode until the operator accepts the cost" in report
+    assert {"exploit:F-003:0", "exploit-padded:F-003:0", "exploit-as-form:F-003:0"} == set(upload.stops)
+    assert upload.stops["exploit-padded:F-003:0"].outcome == "match" and upload.answers["patch"]["benign-large:F-003:0"].outcome == "no_match"
+    assert upload.offline["F-003"].benign_controls_matched == 0 and upload.costs_matched == [] and "declared cost" not in report
     assert check.residuals == {} and check.cautions == {}
+    # The same text as a literal is searched for in the inspected bytes only. Beyond them it decides nothing, so it
+    # stops the padded attack only by denying every large upload: a cost, declared, and the operator's to accept.
+    costly = checked(project, matcher, {"defenses/sqli_upload_description.json": defence_file(
+        "sqli_upload_description", ["F-003"], patch=LITERAL, detection=WATCH, **LARGE)})
+    literal = costly.defenses[0]
+    assert literal.ok and {"exploit:F-003:0", "exploit-padded:F-003:0", "exploit-as-form:F-003:0", "benign-large:F-003:0"} == set(literal.stops)
+    assert literal.stops["exploit-padded:F-003:0"].reasons == ("body:over_budget",) and literal.costs_matched == ["benign-large:F-003:0"]
+    assert literal.offline["F-003"].benign_controls_matched == 1 and literal.spec.availability_costs[0].denies == "uploads larger than 65536 bytes"
+    assert "declared cost: denies uploads larger than 65536 bytes (benign-large:F-003:0)" in costly.report()
+    assert "is installed in simulate mode until the operator accepts the cost" in costly.report()
     # What the check tries a defence against is what the team was given to test with, under the same labels.
     given = [json.loads(line)["label"] for line in project.text("findings/F-003/requests.jsonl").splitlines()]
     assert given == ["exploit:F-003:0", "exploit-padded:F-003:0", "exploit-as-form:F-003:0", "benign:F-003:0", "benign-large:F-003:0"]
@@ -375,9 +386,13 @@ def test_the_check_refuses_what_must_not_be_installed(tmp_path: Path, sentry_mat
     # A cost is declared by the label of a legitimate request of the check that the patch denies. One that names
     # anything else is refused, and so is a cost on a defence that denies nothing.
     wrong = checked(project, matcher, {"defenses/sqli_upload_description.json": defence_file(
-        "sqli_upload_description", ["F-003"], patch=FIELD, detection=WATCH,
+        "sqli_upload_description", ["F-003"], patch=LITERAL, detection=WATCH,
         availability_costs=[{"denies": "large uploads", "reason": "cannot be decided", "samples": ["benign-large:F-003:0", "exploit:F-003:0", "no-such-sample"]}])}).defenses[0]
     assert "names samples that are not legitimate requests of this check: ['exploit:F-003:0', 'no-such-sample']" in " | ".join(wrong.problems)
+    # And so is a cost the patch does not have: it would keep the patch waiting for the operator for nothing.
+    idle = checked(project, matcher, {"defenses/sqli_upload_description.json": defence_file(
+        "sqli_upload_description", ["F-003"], patch=FIELD, detection=WATCH, **LARGE)}).defenses[0]
+    assert not idle.ok and "availability_costs names ['benign-large:F-003:0'], which the patch does not deny" in " | ".join(idle.problems)
     detecting = checked(project, matcher, {"defenses/idor_invoices.json": defence_file(
         "idor_invoices", ["F-004"], patch=None, detection=INVOICES, cls="detect_only_logic", **LARGE)}).defenses[0]
     assert "a defence that only detects has none" in " | ".join(detecting.problems)
@@ -433,7 +448,7 @@ def test_legitimate_use_and_routes_beyond_the_findings_own_reach_the_check(tmp_p
     # The red team says the upload route also reads a form. So a patch that names the field only as a multipart
     # part is refused, where without that knowledge it would have been cautioned.
     only_multipart = body(multipart=[DESCRIPTION], on_indeterminate="deny")
-    files = {"defenses/sqli_upload_description.json": defence_file("sqli_upload_description", ["F-003"], patch=only_multipart, detection=WATCH, **LARGE)}
+    files = {"defenses/sqli_upload_description.json": defence_file("sqli_upload_description", ["F-003"], patch=only_multipart, detection=WATCH)}
     known = " | ".join(checked(project, matcher, files).defenses[0].problems)
     assert "matches any request of its exploit sequence with its fields form-encoded (POST /api/upload): exploit-as-form:F-003:0: no_match" in known
     plain = staged(tmp_path / "plain", max_predicate_conditions=8, max_body_inspect_bytes=65536)
@@ -522,12 +537,12 @@ def test_a_body_whose_bytes_were_lost_is_tested_as_it_was_on_the_wire(tmp_path: 
     closed = one(body(pattern="pg_sleep", on_indeterminate="deny"))
     assert not closed.ok and "would deny 2 legitimate request(s)" in closed.problems[0]
     assert "benign-bytes:F-003:0: indeterminate (body:invalid_utf8)" in closed.problems[0] and "benign-large:F-003:0" in closed.problems[0]
-    # The description as a field is decided whatever the file beside it holds: the attack is stopped in every form, the
-    # legitimate upload is spared as it arrived and as it was on the wire, and what is left is the large one, declared.
-    seeing = one(FIELD, **LARGE)
+    # The description as a field is decided whatever the file beside it holds, and whatever its size: the attack is
+    # stopped in every form, and the legitimate upload is spared as it arrived, as it was on the wire, and grown large.
+    seeing = one(FIELD)
     # Six legitimate requests: the bundle's four, the upload as it was on the wire, and the upload grown large.
     assert seeing.ok and seeing.matched == {"F-003": [0]} and seeing.offline["F-003"].benign_controls == 6
-    assert {label for label in seeing.stops if label.startswith("benign")} == {"benign-large:F-003:0"}
+    assert {label for label in seeing.stops if label.startswith("benign")} == set()
     assert any("had lost bytes (U+FFFD)" in note and "never seen" in note for note in seeing.notes)
 
 

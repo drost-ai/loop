@@ -50,9 +50,17 @@ A body is indeterminate when:
 
 - it has a `Content-Encoding` (`encoding_unsupported`), or the pattern meets bytes that are not UTF-8 (`invalid_utf8`);
 - it is not what its group expects in a way frameworks read differently: a part with two `Content-Disposition` headers, a charset other than UTF-8, a transfer encoding, an encoded part name (`malformed_multipart`); invalid JSON, a byte-order mark, a key given twice, more than 32 levels (`malformed_json`, `duplicate_json_key`, `json_too_deep`); a path that reaches more than 64 values (`json_too_wide`); a form with a `;`, an invalid escape or more than 256 fields (`malformed_form`);
-- **it is longer than `max_inspect_bytes` and nothing in the inspected part matched** (`over_budget`). The field you are holding to a rule may come again after the part that was inspected, so even a conforming field at the start does not decide it.
+- it is not what its group expects in the one way that matters most for a multipart body: the boundary occurs somewhere it is not an unmistakable delimiter (after a bare LF, in the middle of a line). Frameworks disagree about such a body, and a field can be hidden in it from one reader and shown to another (`malformed_multipart`);
+- **it is longer than `max_inspect_bytes`, nothing in the inspected part matched, and the clause cannot be decided on the rest** (`over_budget`). Which clauses can is the next section.
 
-That last case has no good answer today, and you must not pretend it has. With `deny`, every legitimate body longer than the limit is denied: on an upload route, that is every real photo or document. With `pass`, an attacker puts a large part ahead of the payload and the patch never sees it. Loop's check tries both: a legitimate upload grown past the limit (`benign-large:…`) and the attack with its fields behind a large file (`exploit-padded:…`). A patch on such a route therefore denies the large upload and says so (see `availability_costs` in what is delivered), or the defence only detects.
+### Bodies longer than the inspection limit
+
+An upload is megabytes, and the inspection limit is 64 KiB. What decides a longer body depends on what the body clause is made of.
+
+- **A body clause made only of `multipart` conditions (with `json` and `form` groups beside them if wanted, and no literal or pattern) is decided on an upload of any size.** The gateway reads the upload part by part as it forwards it. A part that a condition names is held, up to `max_inspect_bytes`, until it is judged, and the file beside it goes by. So a condition on a text field of an upload costs nothing: a legitimate upload of any size passes, and the attack is stopped wherever in the body the field is, behind a large file too. A named part that is itself longer than `max_inspect_bytes` is undecided, unless a `longer_than` condition on it decides.
+- **A literal or a pattern is searched for in the first `max_inspect_bytes` only, and a JSON or form body is read whole or not at all.** On these, a body longer than the limit with no match in what was inspected is undecided, and there is no good answer: with `deny`, every legitimate body longer than the limit is denied; with `pass`, an attacker pads the body and the clause never sees the payload. On a route that takes uploads, do not use a literal or a pattern: name the field.
+
+Loop's check tries both: a legitimate upload grown past the limit (`benign-large:…`) and the attack with its fields behind a large file (`exploit-padded:…`). Use `on_indeterminate: deny` with field conditions. A body that cannot be decided is then denied, and a legitimate one can always be decided.
 
 ### The rest
 

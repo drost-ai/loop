@@ -25,6 +25,7 @@ from .test_engagement import (
     UPLOAD_COST,
     UPLOAD_DETECT,
     UPLOAD_FIELD,
+    UPLOAD_LITERAL,
     UPLOAD_PATTERN,
     Run,
     defence,
@@ -263,9 +264,9 @@ def test_a_defence_that_never_passes_is_not_installed_and_does_not_hold_up_the_o
 
 def test_the_last_engineer_can_put_right_what_the_check_refuses(tmp_path: Path, sentry_match_bin: str) -> None:
     blind = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_PATTERN)
-    seeing = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+    seeing = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD)
     run, standin = engage(tmp_path, sentry_match_bin, ("F-003",), first={"defenses/sqli_upload_description.json": blind},
-                          repair={"defenses/sqli_upload_description.json": seeing}, accept_availability_costs=True,
+                          repair={"defenses/sqli_upload_description.json": seeing},
                           verifier=lambda proof, round_, _spec, url: verdict(proof, round_, "shield_held", url))
     assert len(run.seen["sent_back"]) == 1 and run.receipts["F-003"].final_state == "enforced_verified"
     # The upload's own bytes came back 403 from the gateway, and the legitimate upload went through.
@@ -273,9 +274,10 @@ def test_the_last_engineer_can_put_right_what_the_check_refuses(tmp_path: Path, 
 
 
 def test_a_patch_that_denies_legitimate_requests_waits_for_the_operator(tmp_path: Path, sentry_match_bin: str) -> None:
-    """The upload patch denies every upload past the gateway's inspection limit, as its defence says.
-    Whether closing the hole is worth that is the operator's to decide: until then nothing is denied."""
-    costly = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+    """A patch that searches the body's bytes denies every upload past the gateway's inspection limit,
+    as its defence says. Whether closing the hole is worth that is the operator's to decide: until
+    then nothing is denied."""
+    costly = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_LITERAL, costs=UPLOAD_COST)
     called = []
     run, standin = engage(tmp_path, sentry_match_bin, ("F-003",), first={"defenses/sqli_upload_description.json": costly},
                           verifier=lambda proof, *_: called.append(proof.finding_id))
@@ -295,10 +297,10 @@ def test_a_patch_that_denies_legitimate_requests_waits_for_the_operator(tmp_path
 
 
 def test_a_proof_that_lost_its_bytes_is_said_to_have_on_its_receipt(tmp_path: Path, sentry_match_bin: str) -> None:
-    seeing = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+    seeing = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD)
     with StandIn(sentry_match_bin) as standin:
         bundle = only(as_text(shop_bundle(standin.url), "F-003"), "F-003")
-        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER, accept_availability_costs=True,
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
                              programs=small_team(("F-003",), {"defenses/sqli_upload_description.json": seeing}),
                              verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
     receipt = run.receipts["F-003"]
@@ -383,6 +385,32 @@ def test_a_hold_that_is_not_a_clean_hold_is_not_a_verification(tmp_path: Path, s
         assert receipt.validations[0].verdict == "shield_held" and receipt.validations[0].legitimate_requests_denied == 1
         assert "the shield denied legitimate requests while it was attacked" in receipt.notes and "GET /api/items" in receipt.notes
         assert run.summary["legitimate_use_tested"]["requests"] == 2  # what was denied is from now on a request no patch may deny
+
+
+def test_a_run_stops_when_its_matcher_is_not_the_one_the_gateway_decides_with(tmp_path: Path, sentry_match_bin: str) -> None:
+    """Loop's check is Sentry's matcher, built into Loop. It says what the gateway will do only if
+    the gateway decides with the same one: an older gateway denies the large upload that a newer
+    matcher says it passes."""
+    from drost_loop.matcher import MatcherUnavailable, SentryMatcher, platform_matcher, same_matcher
+
+    asked: list[str] = []
+
+    def nobody(name: str, _seen: dict) -> Program:
+        asked.append(name)
+        return Program(lambda prompt, system: iter(()))
+
+    with StandIn(sentry_match_bin) as standin:
+        standin.platform_matcher = "drost.sentry.body-matcher.v1"
+        with pytest.raises(MatcherUnavailable, match="decides request bodies with drost.sentry.body-matcher.v1, and this Loop's sentry-match implements"):
+            run_engagement(tmp_path, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-001"), programs=nobody, shape=ONE_READER)
+        assert asked == [] and not standin.rules and not standin.actions  # before any model was asked anything
+    mine = SentryMatcher(sentry_match_bin)
+    mine.check_available()
+    assert mine.version == "drost.sentry.body-matcher.v2"
+    assert platform_matcher({"actions": [{"type": "gateway.request_deny"}, {"type": "x", "body": {"matcher": mine.version}}]}) == mine.version
+    same_matcher(mine.version, {"actions": [{"body": {"matcher": mine.version}}]})
+    with pytest.raises(MatcherUnavailable, match="does not say which body matcher it implements"):
+        same_matcher(mine.version, {"actions": [{"type": "gateway.request_deny"}]})
 
 
 def test_a_model_that_never_answers_stops_the_engagement_with_nothing_installed(tmp_path: Path, sentry_match_bin: str) -> None:

@@ -153,6 +153,7 @@ class StandIn:
         self.refuse_actions_from = refuse_actions_from
         self.verification = "verified"  # what Sentry's own probes say of an enforced action
         self.lifetime: int | None = None  # seconds an action lasts, when shorter than it asked for
+        self.platform_matcher: str | None = None  # the body matcher it claims, when not the one it decides with
         self.by_key: dict[str, dict[str, Any]] = {}  # what each idempotency key created: asked again, it is given again
         self.rules: list[dict[str, Any]] = []
         self.actions: list[dict[str, Any]] = []
@@ -248,6 +249,9 @@ class StandIn:
             return status, {"error": {"code": code, "message": message}}
 
         if method == "GET":
+            if path == "/v1/capabilities":
+                self.matcher.check_available()
+                return 200, {"actions": [{"type": "gateway.request_deny", "body": {"matcher": self.platform_matcher or self.matcher.version}}]}
             if path == "/v1/grants":
                 return 200, {"grants": [{"grant_id": GRANT_ID, "revision": 1, "status": "active", "targets": ["shop-demo"],
                                          "constraints": self.constraints}]}

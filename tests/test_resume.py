@@ -13,13 +13,13 @@ from drost_loop.applier import LoopApplier
 from drost_loop.team.project import Grounding, Limits
 
 from .helpers import Program, StandIn, shop_bundle
-from .test_engagement import SORT_SHAPE, SORT_SIGNATURE, UPLOAD_COST, UPLOAD_DETECT, UPLOAD_FIELD, defence, run_engagement
+from .test_engagement import SORT_SHAPE, SORT_SIGNATURE, UPLOAD_COST, UPLOAD_DETECT, UPLOAD_LITERAL, defence, run_engagement
 from .test_engagement_outcomes import ONE_READER, only, small_team, verdict
 
 BOTH = ["F-001", "F-002"]
 SIGNATURE = defence("sqli_items_sort", "G-001", BOTH, "loop.sqli_items_sort", SORT_SIGNATURE, SORT_SIGNATURE)
 SHAPED = defence("sqli_items_sort", "G-001", BOTH, "loop.sqli_items_sort_r2", SORT_SHAPE, SORT_SHAPE)
-COSTLY = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+COSTLY = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_LITERAL, costs=UPLOAD_COST)
 
 
 class Killed(BaseException):

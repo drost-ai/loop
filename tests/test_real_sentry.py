@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from drost_loop import variants
 from drost_loop.contracts import BypassVerdict, ExploitProof
 from drost_loop.http_probe import replay_exchange
 from drost_loop.sentry_client import SentryClient
@@ -90,7 +91,7 @@ def test_the_whole_loop_against_a_real_platform_and_gateway(tmp_path: Path, sent
 
     run = run_engagement(tmp_path, real_sentry, sentry_match_bin, bundle, verifier=verifier, grant_id=real_sentry.grant_id,
                          grant_revision=real_sentry.grant_revision, policy_sync_wait_seconds=0.5, incident_wait_seconds=10.0,
-                         action_apply_wait_seconds=30.0, accept_availability_costs=True)
+                         action_apply_wait_seconds=30.0)
     assert run.summary["stopped_early"] == "" and run.summary["notes"] == []
 
     sentry = SentryClient(real_sentry.url, real_sentry.token)
@@ -113,10 +114,18 @@ def test_the_whole_loop_against_a_real_platform_and_gateway(tmp_path: Path, sent
         # A hit_only gateway's records are not a traffic baseline: Sentry says so, and the grant allows acting without one.
         assert receipt.impact_preview_state == "insufficient"
     # The upload's patch names the description as a field: the real gateway took the multipart body with its binary part
-    # apart, denied the attack and let the legitimate upload through. What the patch costs was declared and accepted.
-    assert receipts["F-003"].offline_check.exploit_exchanges_matched == 1 and receipts["F-003"].costs_accepted is True
+    # apart, denied the attack and let the legitimate upload through. It costs legitimate use nothing, and declares nothing.
+    assert receipts["F-003"].offline_check.exploit_exchanges_matched == 1 and receipts["F-003"].availability_costs == ()
     upload_patch = next(action for action in sentry.list_actions(target) if action["action_id"] == receipts["F-003"].action_id)
     assert upload_patch["request"]["deny"]["body"]["multipart"][0]["name"] == "description" and upload_patch["request"]["deny"]["body"]["form"]
+    # What Loop's check said of two requests the bundle did not carry, the real gateway does. The legitimate upload
+    # grown to twice the inspection limit reaches the application; the attack behind a file as large is denied by
+    # the upload's own policy, which found the field as the body arrived.
+    upload = bundle.finding("F-003")
+    large = replay_exchange(real_sentry.gateway_url, variants.large_upload(upload.benign_controls[0], 65536))
+    assert large.answered and large.status == 200 and not large.blocked_by_sentry, large
+    padded = replay_exchange(real_sentry.gateway_url, variants.payload_behind_file(upload.exploit_sequence[0], 65536))
+    assert padded.status == 403 and padded.blocked_by_sentry and padded.denied_by_policy == upload_patch["policy_id"], padded
     # The request that got past the first sort patch reached the application, and is denied by the revision.
     assert on_the_wire == {1: (200, False), 2: (403, True)}
     assert [item.verdict for item in receipts["F-001"].validations] == ["shield_bypassed", "shield_held"]
