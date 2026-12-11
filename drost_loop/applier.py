@@ -1228,6 +1228,45 @@ class LoopApplier:
 
     # ------------------------------------------------------------------ receipts
 
+    def _not_blocking(self, covering: list[Installed], enforced: list[Installed]) -> list[str]:
+        """The defences of a finding that block nothing while another of its defences is enforced, each
+        with why: a patch that waits for the operator, one that was refused or could not be installed,
+        a revision held back for its cost, and a defence that only detects on a route that no
+        enforced patch of the finding is on."""
+        def route(predicate: dict[str, Any]) -> str:
+            return json.dumps((predicate.get("route") or {}).get("path") or {}, sort_keys=True)
+
+        patched = {route(item.spec.virtual_patch.predicate) for item in enforced}
+        out = []
+        for item in covering:
+            name = item.spec.name
+            accept = f"`drost-loop accept --run {self.run_id} --defense {name}`"
+            if item.state == ENFORCED:
+                if item.held_back:
+                    out.append(f"a revision of `{name}` that the check accepted is not installed, because it denies legitimate requests "
+                               f"that the operator has not accepted ({accept})")
+            elif item.spec.virtual_patch is None:
+                where = (item.spec.detection_rule.predicate.get("route") or {}).get("path") or {}
+                if route(item.spec.detection_rule.predicate) not in patched:
+                    out.append(f"`{name}` only detects, on {where.get('value') or 'every route'}: nothing blocks there")
+            elif item.awaiting_operator:
+                out.append(f"`{name}` is in simulate mode and denies nothing until the operator accepts what it costs ({accept})")
+            elif item.state == REJECTED:
+                out.append(f"`{name}` was refused or taken off because of what it would deny")
+            elif item.state == SIMULATED:
+                out.append(f"`{name}` is in simulate mode and denies nothing")
+            else:
+                out.append(f"`{name}` could not be installed")
+        return out
+
+    def awaiting(self) -> list[dict[str, Any]]:
+        """What is the operator's to decide in this run: each defence whose patch, or whose accepted
+        revision, waits for its cost to be accepted, with what it costs and the command that accepts it."""
+        return [{"defense": inst.spec.name, "findings": list(inst.spec.finding_ids),
+                 "costs": [cost.to_dict() for cost in inst.spec.availability_costs] if inst.awaiting_operator else list(inst.held_back),
+                 "accept": f"drost-loop accept --run {self.run_id} --defense {inst.spec.name}"}
+                for inst in self.run.installed.values() if inst.awaiting_operator or inst.held_back]
+
     def _receipt(self, proof: ExploitProof, run: Run, left: LeftOpen, failure: str) -> VerificationReceipt:
         finding, result, validated = proof.finding_id, run.result, run.validations.get(proof.finding_id, [])
         covering = [inst for inst in run.installed.values() if finding in inst.spec.finding_ids]
@@ -1306,6 +1345,12 @@ class LoopApplier:
                 notes.append("Drost Adversarial returned shield_held, and the shield denied legitimate requests while it was attacked. " + last.note)
             else:
                 state = STATE_ENFORCED_VERIFIED
+            # A finding's defence is every defence that lists it. Where one of them is not in force, what was
+            # attacked and held is part of that defence, and the finding is not verified on the strength of it.
+            if undone := self._not_blocking(covering, enforced):
+                notes.append("What is enforced for this finding is not all of its defence: " + "; ".join(undone) + ".")
+                if state == STATE_ENFORCED_VERIFIED:
+                    state = STATE_ENFORCED_UNVERIFIED
         elif inst.awaiting_operator:
             state = STATE_AWAITING_OPERATOR
         else:
@@ -1357,12 +1402,7 @@ class LoopApplier:
             "findings": {receipt.finding_id: {"final_state": receipt.final_state, "receipt_digest": receipt.digest()} for receipt in receipts},
             "validations": {finding: [item.to_dict() for item in items] for finding, items in run.validations.items() if items},
             # What the operator is asked: the costs that await acceptance, and what the readers could not settle.
-            "awaiting_operator": [
-                {"defense": inst.spec.name, "findings": list(inst.spec.finding_ids),
-                 "costs": [cost.to_dict() for cost in inst.spec.availability_costs] if inst.awaiting_operator else list(inst.held_back),
-                 "accept": f"drost-loop accept --run {self.run_id} --defense {inst.spec.name}"}
-                for inst in run.installed.values() if inst.awaiting_operator or inst.held_back
-            ],
+            "awaiting_operator": self.awaiting(),
             "open_questions": run.engagement.open_questions() if run.engagement is not None else [],
             "left_open": {"residuals": left.residuals, "cautions": left.cautions},
             "legitimate_use_tested": {"requests": left.legitimate_requests, "largest_body_bytes": left.largest_legitimate_body},

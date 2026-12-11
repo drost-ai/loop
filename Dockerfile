@@ -50,6 +50,7 @@ COPY --from=sentry-match-build /out/sentry-match /usr/local/bin/sentry-match
 RUN chmod 0755 /usr/local/bin/sentry-match \
     && /usr/local/bin/sentry-match -features | grep -q '"body_base64"' \
     && /usr/local/bin/sentry-match -features | grep -q '"body_multipart"' \
+    && /usr/local/bin/sentry-match -features | grep -q '"body_encoding_dispatch"' \
     && /usr/local/bin/sentry-match -features | grep -q '"body_form"' \
     && /usr/local/bin/sentry-match -features | grep -q '"body_stream"' \
     && /usr/local/bin/sentry-match -features | grep -q '"field_length"' \

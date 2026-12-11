@@ -121,6 +121,7 @@ More than the bundle's requests ([team/trial.py](drost_loop/team/trial.py), [var
 | `benign:…`, `operator:<n>` | The findings' own controls; legitimate requests the red team or the operator supplied | Not denied |
 | `benign-large:…`, `operator-large:<n>` | A legitimate upload with its file grown to twice the inspection limit | Not denied |
 | `benign-multipart-bytes:…`, `benign-bytes:…` | As for the attack | Not denied |
+| `benign-as-form:…`, `benign-as-multipart:…`, `operator-as-form:<n>`, … | A legitimate form in the other form encoding, where the route is known to take it | Not denied |
 
 ### 4.2 What it asks of one defence
 
@@ -141,7 +142,7 @@ More than the bundle's requests ([team/trial.py](drost_loop/team/trial.py), [var
 ### 4.4 What it reports without refusing
 
 - **Not stopped by any patch.** A request of a sequence that got past which no patch matches, and which could be the way past: it is not on a route the bundle's legitimate requests use, not a step of the proof that no patch was meant to stop, and not a plain read. A red team records several ways past in one sequence, beside the steps that set them up. A patch that stops one of them satisfies 4.3; the others are named here, to the team while it works and on the finding's receipt, and a finding with one is not called verified.
-- **Not tested against a patch that stops it.** The attack in a form encoding that nothing shows the route reads.
+- **Not tested against a patch that stops it.** The attack in a form encoding that nothing shows the route reads, where a patch lets it through. Sentry leaves a body undecided when it is in an encoding the patch's clause has no group for, so a patch that fails closed stops the attack re-sent that way. It then also denies the application's own client if that client sends the other encoding, which is why a legitimate request in the other encoding stands against the patch where the route is known to take it (4.1), and why the check notes a patch that has no group for an encoding its route takes.
 
 ### 4.5 What it rests on, and what it proves
 
@@ -185,7 +186,7 @@ What it proves is bounded. It tests a defence against the requests above. It doe
 
 | State | What was observed |
 |---|---|
-| `enforced_verified` | A patch for the finding is enforced and in force; the finding's own exploit was denied at the gateway by that patch's policy; Sentry's own verification did not fail; Drost Adversarial returned `shield_held` against the actions that are in force now, in a complete attempt that denied no legitimate request; and no request that got past in an earlier round is left unstopped. |
+| `enforced_verified` | A patch for the finding is enforced and in force; the finding's own exploit was denied at the gateway by that patch's policy; Sentry's own verification did not fail; Drost Adversarial returned `shield_held` against the actions that are in force now, in a complete attempt that denied no legitimate request; no request that got past in an earlier round is left unstopped; and every defence that lists the finding blocks what it was written to block. |
 | `enforced_unverified` | A patch is enforced, and one of those does not hold. The notes say which. |
 | `enforced_bypassed` | A patch is enforced and partial: after the last round Drost Adversarial still gets past it. |
 | `awaiting_operator` | The patch is installed in simulate mode and denies nothing. Enforcing it denies legitimate requests the defence declares, and the operator has not accepted that. |
@@ -194,6 +195,8 @@ What it proves is bounded. It tests a defence against the requests above. It doe
 | `rejected_impact` | The patch was refused or taken off because it would touch protected scope or legitimate requests. |
 | `not_addressed` | No defence that passes Loop's check covers the finding. The receipt gives the reason. |
 | `aborted` | An error stopped the work. The receipt says what is still on Sentry. |
+
+A finding's defence is every defence that lists it: one for each route its attack reaches, or one enforced now beside one that closes more at a cost. The red team attacks what is enforced. So a finding with an enforced patch that held is still `enforced_unverified` while another of its defences blocks nothing: a patch that awaits the operator, one that was refused or could not be installed, a revision held back for its cost, or a defence that only detects on a route no enforced patch of the finding is on. The notes name it and say why.
 
 Beside the state, a receipt carries what the state does not say: every defence that lists the finding (`defenses`), what the team assumed (`assumptions`), which legitimate requests the patch denies and whether that was accepted (`availability_costs`, `costs_accepted`), what is known to be left open (`residuals`, `cautions`), how much legitimate use the patch was tested against (`legitimate_requests_tested`, `largest_legitimate_body_bytes`), and when the patch expires (`expires_at`).
 
@@ -256,14 +259,14 @@ Authenticated, confidential transport envelope over TLS 1.3 mTLS:
 Drost Loop pairs with [Drost Sentry](https://github.com/drost-ai/sentry) configured with `capture_mode: "hit_only"`:
 
 - **Pre-forward evaluation** of `gateway.request_deny` actions and custom detection rules, including bounded request-body inspection (`payload_bytes.v1`), without writing routine traffic to disk.
-- **A predicate language that names a field and holds it to a shape**: `not_regex`, `not_equals`, `absent` and `longer_than` on headers and query parameters, and on the fields of a multipart, JSON or form-encoded body (`body.multipart`, `body.json`, `body.form`), with every occurrence of a field judged and anything frameworks read differently left undecided.
+- **A predicate language that names a field and holds it to a shape**: `not_regex`, `not_equals`, `absent` and `longer_than` on headers and query parameters, and on the fields of a multipart, JSON or form-encoded body (`body.multipart`, `body.json`, `body.form`), with every occurrence of a field judged and anything frameworks read differently left undecided. One group reads a body, the one for its encoding, and a body in an encoding the clause has no group for is undecided.
 - **Several findings on one control** (`external_findings`), so that one defence for one root cause cites every finding it covers.
 - **Route shapes** (`GET /v1/targets/{target}/route-shapes`): methods, canonical paths, status distribution, the names of query parameters, and per-field counts of length and character kind. Never a value.
 - **`renews`** on an action request: the next revision of the same policy, which may change the mode and the predicate, with the renewed action superseded in the same step.
 - **The gateway's own account of a deny**: `Sentry-Origin: sentry` and `Sentry-Decision: deny; policy=<id>; revision=<n>` on the response, and `policy_id`, `policy_revision`, `expires_at` and `loop_run_id` on the action.
 - **An impact preview that leaves `hit_only` records out of its baseline.** A `hit_only` gateway records only what a control matched, so those records are not a traffic sample.
 - **A grant and a target that allow acting without a baseline.** In `hit_only` mode every enforced patch has unknown impact. The grant needs `on_insufficient_baseline: allow`, and the target's `limits.max_unknown_impact_controls` must be at least the number of patches kept in force at once, plus one while a revision is being installed.
-- **`sentry-match`** (`cmd/sentry-match`) with `-features` reporting `body_base64`, `body_form`, `body_json`, `body_multipart`, `body_stream`, `conditions`, `field_length`, `field_negation`, `indeterminate_reason` and `query_map_encoding`, and naming its body matcher: Sentry's compiler, canonicaliser and matcher, taking a sample's body as exact bytes, deciding a body longer than the inspection limit as a gateway does, and saying why a clause could not be decided.
+- **`sentry-match`** (`cmd/sentry-match`) with `-features` reporting `body_base64`, `body_encoding_dispatch`, `body_form`, `body_json`, `body_multipart`, `body_stream`, `conditions`, `field_length`, `field_negation`, `indeterminate_reason` and `query_map_encoding`, and naming its body matcher: Sentry's compiler, canonicaliser and matcher, taking a sample's body as exact bytes, deciding a body longer than the inspection limit as a gateway does, and saying why a clause could not be decided.
 - **A named part of an upload decided whatever the upload's size.** A body clause made of conditions on the parts of a multipart body is decided as the body arrives: the gateway holds a named part until it is judged and lets the file beside it go by. A patch on a text field of an upload route therefore costs legitimate use nothing, and is not passed by putting the field behind a large file.
 - **A multipart body read as every framework would read it, or left undecided.** A boundary that is a delimiter to one framework and content to another hides a field from a reader that follows either. Sentry leaves such a body undecided, which a clause that fails closed denies.
 
@@ -285,7 +288,7 @@ Some of what a defence depends on is not in the evidence, and is not the team's 
 
 **Afterwards**, in the engagement summary and on the receipts:
 
-- `awaiting_operator`: each patch that is installed in simulate mode, or each revision that was held back, because enforcing it denies legitimate requests: what it denies, why, and the command that accepts it. `drost-loop accept --run <id> [--defense <name>]` takes the run up again with that decision made: the patch is enforced, checked on the wire and attacked.
+- `awaiting_operator`: each patch that is installed in simulate mode, or each revision that was held back, because enforcing it denies legitimate requests: what it denies, why, and the command that accepts it. It is a list of defences, and what `drost-loop run` prints is the same list: a finding whose other patch is enforced is not in the state `awaiting_operator`, and its defence that waits is still asked about. `drost-loop accept --run <id> [--defense <name>]` takes the run up again with that decision made: the patch is enforced, checked on the wire and attacked.
 - `open_questions`: what the readers could not settle from the evidence, worded as questions. Answered in the operator's notes, they are settled for the next engagement.
 
 ---

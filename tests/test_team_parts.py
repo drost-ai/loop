@@ -445,16 +445,31 @@ def test_legitimate_use_and_routes_beyond_the_findings_own_reach_the_check(tmp_p
     said = " | ".join(shaped.defenses[0].problems)
     # The shape that spared the bundle's two controls denies both of these: a column with a direction, and two columns.
     assert "would deny 2 legitimate request(s)" in said and "operator:0: match" in said and "operator:1: match" in said
-    # The red team says the upload route also reads a form. So a patch that names the field only as a multipart
-    # part is refused, where without that knowledge it would have been cautioned.
+    # A patch that names the field only as a multipart part leaves a form-encoded body undecided, and denies it:
+    # that stops the attack sent as a form, and it denies the application's own client when it sends a form. The
+    # red team says this route takes one. So a legitimate form stands against the patch, and the patch is refused.
     only_multipart = body(multipart=[DESCRIPTION], on_indeterminate="deny")
     files = {"defenses/sqli_upload_description.json": defence_file("sqli_upload_description", ["F-003"], patch=only_multipart, detection=WATCH)}
-    known = " | ".join(checked(project, matcher, files).defenses[0].problems)
-    assert "matches any request of its exploit sequence with its fields form-encoded (POST /api/upload): exploit-as-form:F-003:0: no_match" in known
+    known = checked(project, matcher, files).defenses[0]
+    said = " | ".join(known.problems)
+    assert "would deny 1 legitimate request(s): benign-as-form:F-003:0: indeterminate (body:unexpected_content_type)" in said
+    assert known.stops["exploit-as-form:F-003:0"].reasons == ("body:unexpected_content_type",)
+    assert any("no group for application/x-www-form-urlencoded, which its route is known to take" in note for note in known.notes)
+    # With a group for each encoding the route takes, the form is read and decided: the attack is matched, the legitimate one spared.
+    named = checked(project, matcher, {"defenses/sqli_upload_description.json": defence_file("sqli_upload_description", ["F-003"], patch=FIELD, detection=WATCH)}).defenses[0]
+    assert named.ok and named.stops["exploit-as-form:F-003:0"].outcome == "match" and named.answers["patch"]["benign-as-form:F-003:0"].outcome == "no_match"
+    # Where nothing says the route takes a form, there is no legitimate form to deny: the patch passes, and stops the attack sent as one.
     plain = staged(tmp_path / "plain", max_predicate_conditions=8, max_body_inspect_bytes=65536)
     unknown = checked(plain, matcher, files)
-    assert unknown.defenses[0].ok and "its exploit sequence with its fields form-encoded is not stopped" in unknown.cautions["F-003"][0]
-    assert "NOT TESTED AGAINST A PATCH THAT STOPS IT" in unknown.report()
+    assert unknown.defenses[0].ok and "exploit-as-form:F-003:0" in unknown.defenses[0].stops and unknown.cautions == {}
+    assert "benign-as-form:F-003:0" not in unknown.defenses[0].answers["patch"]
+    # A patch that passes what it cannot decide lets the attack through in the other encoding. Nothing shows the
+    # route takes it, so that is said and not refused.
+    lenient = {"defenses/sqli_upload_description.json": defence_file(
+        "sqli_upload_description", ["F-003"], patch=body(multipart=[DESCRIPTION], on_indeterminate="pass"), detection=WATCH)}
+    open_ = checked(plain, matcher, lenient)
+    assert open_.defenses[0].ok and "its exploit sequence with its fields form-encoded is not stopped" in open_.cautions["F-003"][0]
+    assert "NOT TESTED AGAINST A PATCH THAT STOPS IT" in open_.report()
 
 
 def test_a_text_only_multipart_proof_is_tried_with_a_file_beside_its_fields(tmp_path: Path, sentry_match_bin: str) -> None:

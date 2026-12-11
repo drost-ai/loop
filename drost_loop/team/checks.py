@@ -296,6 +296,21 @@ async def check_output(
     return out
 
 
+def _unread_encodings(predicate: dict[str, Any], ctx: Context) -> list[str]:
+    """The encodings a patch's route is known to take that its body clause has conditions on
+    fields for none of. Empty for a clause with no conditions on fields, and for a route named
+    by a prefix."""
+    body, path = predicate.get("body") or {}, ((predicate.get("route") or {}).get("path") or {})
+    groups = {kind for key, kind in (("multipart", "multipart/form-data"), ("form", variants.FORM), ("json", "application/json")) if body.get(key)}
+    if not groups or path.get("op") != "exact":
+        return []
+    known: set[str] = set()
+    for method in predicate.get("methods") or sorted({key[0] for key in ctx.reads}):
+        for kind in ctx.reads.get(variants.route_key(HTTPExchange(method=str(method).upper(), path=str(path.get("value") or "/"))), ()):
+            known.add("application/json" if kind.endswith("+json") else kind)
+    return sorted(kind for kind in known - groups if kind in ("multipart/form-data", variants.FORM, "application/json"))
+
+
 async def judge(check: DefenseCheck, ctx: Context) -> None:
     """Put one defence's predicates to Sentry's matcher, over every form of the sequences of the
     findings it lists and over every legitimate request. What the set stops between its
@@ -324,6 +339,10 @@ async def judge(check: DefenseCheck, ctx: Context) -> None:
                 check.problems.append(f"{which} sets max_inspect_bytes to {wanted}. A body clause inspects all that is allowed here, "
                                       f"{allowed} bytes: write that. The inspection limit is not a way to bound a body or a field: a "
                                       "smaller one denies every longer legitimate body. `longer_than` bounds a field.")
+            if which.startswith("virtual_patch") and (unread := _unread_encodings(predicate, ctx)):
+                check.notes.append(f"{which} has conditions on fields and no group for {', '.join(unread)}, which its route is known to take. "
+                                   "Sentry leaves a body in an encoding the clause has no group for undecided, so this patch denies "
+                                   "every such body: give the clause a group for it if the application's own clients send it.")
         return {result.label: result for result in report.results if result.matched}
 
     detects = await put("detection_rule.predicate", spec.detection_rule.predicate)

@@ -7,6 +7,7 @@ A receipt says only what was observed. None of these may read as "verified".
 from __future__ import annotations
 
 import dataclasses
+import json
 from pathlib import Path
 from typing import Any
 
@@ -385,6 +386,65 @@ def test_a_hold_that_is_not_a_clean_hold_is_not_a_verification(tmp_path: Path, s
         assert receipt.validations[0].verdict == "shield_held" and receipt.validations[0].legitimate_requests_denied == 1
         assert "the shield denied legitimate requests while it was attacked" in receipt.notes and "GET /api/items" in receipt.notes
         assert run.summary["legitimate_use_tested"]["requests"] == 2  # what was denied is from now on a request no patch may deny
+
+
+ANY_SORT = {"methods": ["GET"], "route": {"path": {"op": "prefix", "value": "/api/"}}, "query": SORT_SHAPE["query"]}
+
+
+@pytest.mark.parametrize("sibling", ["awaits the operator", "could not be installed", "only detects"])
+def test_a_finding_is_not_verified_while_one_of_its_defences_blocks_nothing(tmp_path: Path, sentry_match_bin: str, sibling: str) -> None:
+    """A finding may have several defences: one for each route, or one enforced now and one that
+    closes more at a cost. The red team attacks what is enforced. That it held says nothing of
+    the part whose defence is not in force."""
+    both = ["F-001", "F-002"]
+    shaped = defence("sqli_items_sort", "G-001", both, "loop.sqli_items_sort", SORT_SHAPE, SORT_SHAPE)
+    other, refuse = {
+        "awaits the operator": (defence("sqli_items_sort_closed", "G-001", both, "loop.sqli_items_sort_closed", SORT_SHAPE,
+                                        {**SORT_SHAPE, "query": [{"name": "sort", "op": "not_equals", "value": "name"}]},
+                                        costs=[{"denies": "every sort order but `name`", "reason": "the column list is not known", "samples": ["benign:F-002:0"]}]), None),
+        "could not be installed": (defence("sqli_items_sort_also", "G-001", both, "loop.sqli_items_sort_also", SORT_SHAPE,
+                                           {**SORT_SHAPE, "query": [{"name": "sort", "op": "contains", "value": "'"}]}), 2),
+        "only detects": (defence("sqli_any_sort", "G-001", both, "loop.sqli_any_sort", ANY_SORT, None, "detect_only_logic"), None),
+    }[sibling]
+    name = json.loads(other)["defense"]
+    with StandIn(sentry_match_bin, refuse_actions_from=refuse) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
+                             programs=small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": shaped, f"defenses/{name}.json": other}),
+                             verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
+        enforced = standin.enforced()
+    assert len(enforced) == 1 and enforced[0]["request"]["deny"] == SORT_SHAPE
+    for finding in both:
+        receipt = run.receipts[finding]
+        # The patch that is enforced was attacked and held, and the receipt leads with it. The finding is not verified.
+        assert receipt.final_state == "enforced_unverified" and receipt.defense_name == "sqli_items_sort"
+        assert [item.verdict for item in receipt.validations] == ["shield_held"]
+        assert "What is enforced for this finding is not all of its defence: " in receipt.notes
+        assert [item["name"] for item in receipt.defenses] == ["sqli_items_sort", name]
+    notes = run.receipts["F-001"].notes
+    accept = f"drost-loop accept --run {run.run_id} --defense {name}"
+    if sibling == "awaits the operator":
+        assert f"`{name}` is in simulate mode and denies nothing until the operator accepts what it costs (`{accept}`)" in notes
+        # The operator is asked, wherever they look: the summary, and what the command prints, name the defence that waits.
+        assert [(item["defense"], item["accept"]) for item in run.summary["awaiting_operator"]] == [(name, accept)]
+        assert [(item["defense"], item["accept"]) for item in run.applier.awaiting()] == [(name, accept)]
+    elif sibling == "could not be installed":
+        assert f"`{name}` could not be installed" in notes and run.summary["awaiting_operator"] == []
+    else:
+        assert f"`{name}` only detects, on /api/: nothing blocks there" in notes
+
+
+def test_a_defence_that_only_detects_where_a_patch_is_enforced_leaves_nothing_open(tmp_path: Path, sentry_match_bin: str) -> None:
+    """A second defence that watches the very route the patch is on blocks nothing more and leaves nothing open."""
+    both = ["F-001", "F-002"]
+    shaped = defence("sqli_items_sort", "G-001", both, "loop.sqli_items_sort", SORT_SHAPE, SORT_SHAPE)
+    watching = defence("sqli_items_watch", "G-001", both, "loop.sqli_items_watch", SORT_SHAPE, None, "detect_only_logic")
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
+                             programs=small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": shaped, "defenses/sqli_items_watch.json": watching}),
+                             verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
+    assert {finding: receipt.final_state for finding, receipt in run.receipts.items()} == {"F-001": "enforced_verified", "F-002": "enforced_verified"}
 
 
 def test_a_run_stops_when_its_matcher_is_not_the_one_the_gateway_decides_with(tmp_path: Path, sentry_match_bin: str) -> None:

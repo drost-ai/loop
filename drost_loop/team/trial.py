@@ -20,7 +20,7 @@ Labels are `<kind>:<finding>:<place in its sequence>`. The kinds:
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .. import variants
@@ -69,6 +69,9 @@ class Context:
     benign: list[tuple[str, HTTPExchange]]  # every legitimate request, with its label
     benign_routes: set[tuple[str, str]]  # the routes the bundle's legitimate requests use
     allow_site_wide: bool = False
+    # The encodings each route is known to take: from every request of the bundle, what the
+    # gateway has seen, and what the red team says of the application's routes.
+    reads: dict[tuple[str, str], set[str]] = field(default_factory=dict)
 
     def benign_samples(self) -> list[dict[str, Any]]:
         return [exchange.sample(label, expect_match=False) for label, exchange in self.benign]
@@ -116,8 +119,18 @@ def context(bundle: FindingsBundle, matcher: Matcher | None, *, inspect_limit: i
         if kind := variants.media_type(exchange)[0]:
             reads.setdefault(variants.route_key(exchange), set()).add(kind)
 
+    ctx.reads = reads
+
     def known_to_read(exchanges: tuple[HTTPExchange, ...], touched: tuple[int, ...], kind: str) -> bool:
         return any(kind in reads.get(variants.route_key(exchanges[at]), ()) for at in touched)
+
+    def other_encodings(prefix: str, rest: str, request: HTTPExchange) -> None:
+        """A legitimate form in the other encoding of a form, where the route is known to take it. A body
+        clause denies a body in an encoding it has no group for, so a patch that names a field in one
+        encoding only would deny the application's own client when it sends the other."""
+        for tag, change, kind in (("as-form", variants.as_form, variants.FORM), ("as-multipart", variants.as_multipart, "multipart/form-data")):
+            if kind in reads.get(variants.route_key(request), ()) and (other := change(whole(request))) is not None:
+                ctx.benign.append((f"{prefix}-{tag}:{rest}", other))
 
     def forms_of(finding: str, what: str, prefix: str, exchanges: tuple[HTTPExchange, ...], round_: int) -> list[Sequence]:
         out = [Sequence(finding, what, prefix, exchanges, tuple(range(len(exchanges))), round_)]
@@ -154,11 +167,13 @@ def context(bundle: FindingsBundle, matcher: Matcher | None, *, inspect_limit: i
             # A real upload is larger than the red team's: the same upload, past the inspection limit.
             if limit and (large := variants.large_upload(whole(control), limit)) is not None:
                 ctx.benign.append((sample_label("benign-large", finding, at), large))
+            other_encodings("benign", f"{finding}:{at}", control)
     for at, sample in enumerate(operator_benign or []):
         ctx.benign.append((f"operator:{at}", sample))
         ctx.benign_routes.add(variants.route_key(sample))
         if limit and (large := variants.large_upload(whole(sample), limit)) is not None:
             ctx.benign.append((f"operator-large:{at}", large))
+        other_encodings("operator", str(at), sample)
     return ctx
 
 

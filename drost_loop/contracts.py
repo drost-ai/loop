@@ -9,7 +9,7 @@ Loop's own, written by Loop and read by its operator:
 - drost.loop.defense-file.v1 (what the Synthesizer team leaves in its output folder)
 - drost.loop.defense-spec.v2 (DefenseSpec: one defence for one root cause, covering one or more findings)
 - drost.loop.validation-report.v1 (ValidationReport: Drost Adversarial's verdicts on a set of findings)
-- drost.loop.verification-receipt.v2 (VerificationReceipt: how one finding stands)
+- drost.loop.verification-receipt.v3 (VerificationReceipt: how one finding stands)
 
 An HTTP exchange may carry its body as exact bytes (`body_base64`). The field is left out when
 it is empty, so a proof that does not use it reads, writes and digests exactly as before.

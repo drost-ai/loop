@@ -396,9 +396,10 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         "loop_run_id": applier.run_id,
         "findings_count": len(bundle.findings),
         "states": {r.finding_id: r.final_state for r in receipts},
-        # What is the operator's to decide: a patch that waits for them, by the command that accepts it.
-        "awaiting_operator": sorted({f"drost-loop accept --config {args.config} --run {applier.run_id} --defense {r.defense_name}"
-                                     for r in receipts if r.final_state == "awaiting_operator"}),
+        # What is the operator's to decide: each patch that waits for them, by the command that accepts it. A finding
+        # may have another patch enforced meanwhile, so this is asked of the defences and not read off the findings' states.
+        "awaiting_operator": sorted(f"drost-loop accept --config {args.config} --run {applier.run_id} --defense {item['defense']}"
+                                    for item in applier.awaiting()),
         "receipts": [r.sealed() for r in receipts],
     }
     print(json.dumps(output, indent=2))

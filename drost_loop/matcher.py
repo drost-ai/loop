@@ -22,6 +22,7 @@ from typing import Any, Protocol
 
 REQUIRED_FEATURES = (
     "body_base64",
+    "body_encoding_dispatch",
     "body_form",
     "body_json",
     "body_multipart",

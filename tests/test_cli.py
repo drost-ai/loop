@@ -16,7 +16,7 @@ from drost_loop.synthesizer import SynthesizerEngine
 from drost_loop.workbench import serve as serve_workbench
 
 from .helpers import GRANT_ID, StandIn, shop_bundle
-from .test_engagement import UPLOAD_COST, UPLOAD_DETECT, UPLOAD_LITERAL, defence
+from .test_engagement import SORT_SHAPE, UPLOAD_COST, UPLOAD_DETECT, UPLOAD_LITERAL, defence
 from .test_engagement_outcomes import SIGNATURE, only, small_team
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -168,6 +168,32 @@ def test_accept_enforces_a_patch_that_waited_and_renew_extends_it(tmp_path: Path
         renewed = json.loads(capsys.readouterr().out)["renewed"]
         assert [(item["defense"], item["renewed"]) for item in renewed] == [("sqli_upload_description", True)]
         assert standin.enforced()[0]["renews"] == before and renewed[0]["action_id"] == standin.enforced()[0]["action_id"]
+
+
+def test_what_waits_for_the_operator_is_printed_even_when_another_patch_of_the_finding_is_enforced(
+        tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    """Two defences of one finding: one enforced, one that waits for its cost to be accepted. The
+    finding's state is about the patch that is enforced. What the command prints for the operator
+    is asked of the defences, so the one that waits is named."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
+    both = ["F-001", "F-002"]
+    shaped = defence("sqli_items_sort", "G-001", both, "loop.sqli_items_sort", SORT_SHAPE, SORT_SHAPE)
+    closing = defence("sqli_items_sort_closed", "G-001", both, "loop.sqli_items_sort_closed", SORT_SHAPE,
+                      {**SORT_SHAPE, "query": [{"name": "sort", "op": "not_equals", "value": "name"}]},
+                      costs=[{"denies": "every sort order but `name`", "reason": "the column list is not known", "samples": ["benign:F-002:0"]}])
+    scripted(monkeypatch, small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": shaped, "defenses/sqli_items_sort_closed.json": closing}))
+    with StandIn(sentry_match_bin) as standin, workbench(tmp_path / "cases") as socket_path:
+        bundle = tmp_path / "findings-bundle.json"
+        bundle.write_text(json.dumps(only(shop_bundle(standin.url), "F-001", "F-002").to_dict()))
+        config = configuration(tmp_path, standin, sentry_match_bin, socket_path)
+        assert cli.main(["run", "--config", str(config), "--findings-json", str(bundle)]) == 0
+        printed = json.loads(capsys.readouterr().out)
+        assert len(standin.enforced()) == 1 and [action["mode"] for action in standin.actions].count("simulate") == 2
+    # No finding's state is awaiting_operator: each has a patch enforced. The defence that waits is printed all the same.
+    assert set(printed["states"].values()) == {"enforced_unverified"}
+    assert printed["awaiting_operator"] == [f"drost-loop accept --config {config} --run {printed['loop_run_id']} --defense sqli_items_sort_closed"]
+    assert all("`sqli_items_sort_closed` is in simulate mode and denies nothing until the operator accepts what it costs" in receipt["notes"]
+               for receipt in printed["receipts"])
 
 
 def test_run_stops_before_any_model_when_it_cannot_decide(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch) -> None:
