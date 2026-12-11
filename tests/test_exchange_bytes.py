@@ -22,9 +22,9 @@ def body_clause(**fields) -> dict:
     return {**UPLOAD, "body": {"representation": "payload_bytes.v1", "max_inspect_bytes": 16384, **fields}}
 
 
-def upload(caption: str) -> HTTPExchange:
+def upload(description: str) -> HTTPExchange:
     return HTTPExchange(method="POST", path="/api/upload", content_type="multipart/form-data; boundary=XBOUND",
-                        body_base64=base64.b64encode(binary_multipart(caption)).decode("ascii"))
+                        body_base64=base64.b64encode(binary_multipart(description)).decode("ascii"))
 
 
 def test_a_proof_without_exact_bytes_reads_writes_and_digests_as_before() -> None:

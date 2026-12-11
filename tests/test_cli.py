@@ -142,8 +142,8 @@ def test_what_the_operator_supplies_reaches_the_team_and_the_check(tmp_path: Pat
 
 def test_accept_enforces_a_patch_that_waited_and_renew_extends_it(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
-    costly = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
-    scripted(monkeypatch, small_team(("F-003",), {"defenses/sqli_upload_caption.json": costly}))
+    costly = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+    scripted(monkeypatch, small_team(("F-003",), {"defenses/sqli_upload_description.json": costly}))
     with StandIn(sentry_match_bin) as standin, workbench(tmp_path / "cases") as socket_path:
         bundle = tmp_path / "findings-bundle.json"
         bundle.write_text(json.dumps(only(shop_bundle(standin.url), "F-003").to_dict()))
@@ -153,7 +153,7 @@ def test_accept_enforces_a_patch_that_waited_and_renew_extends_it(tmp_path: Path
         run_id = first["loop_run_id"]
         # The run says what is the operator's to decide, by the command that decides it.
         assert first["states"] == {"F-003": "awaiting_operator"} and not standin.enforced()
-        assert first["awaiting_operator"] == [f"drost-loop accept --config {config} --run {run_id} --defense sqli_upload_caption"]
+        assert first["awaiting_operator"] == [f"drost-loop accept --config {config} --run {run_id} --defense sqli_upload_description"]
 
         with pytest.raises(RuntimeError, match="has no defence named"):
             cli.main(["accept", "--config", str(config), "--run", run_id, "--defense", "no_such_defence"])
@@ -166,7 +166,7 @@ def test_accept_enforces_a_patch_that_waited_and_renew_extends_it(tmp_path: Path
 
         assert cli.main(["renew", "--config", str(config), "--run", run_id]) == 0
         renewed = json.loads(capsys.readouterr().out)["renewed"]
-        assert [(item["defense"], item["renewed"]) for item in renewed] == [("sqli_upload_caption", True)]
+        assert [(item["defense"], item["renewed"]) for item in renewed] == [("sqli_upload_description", True)]
         assert standin.enforced()[0]["renews"] == before and renewed[0]["action_id"] == standin.enforced()[0]["action_id"]
 
 

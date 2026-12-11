@@ -112,11 +112,11 @@ def test_the_whole_loop_against_a_real_platform_and_gateway(tmp_path: Path, sent
         assert receipt.expires_at.startswith("20") and receipt.validations[-1].action_ids == (receipt.action_id,)
         # A hit_only gateway's records are not a traffic baseline: Sentry says so, and the grant allows acting without one.
         assert receipt.impact_preview_state == "insufficient"
-    # The upload's patch names the caption as a field: the real gateway took the multipart body with its binary part
+    # The upload's patch names the description as a field: the real gateway took the multipart body with its binary part
     # apart, denied the attack and let the legitimate upload through. What the patch costs was declared and accepted.
     assert receipts["F-003"].offline_check.exploit_exchanges_matched == 1 and receipts["F-003"].costs_accepted is True
     upload_patch = next(action for action in sentry.list_actions(target) if action["action_id"] == receipts["F-003"].action_id)
-    assert upload_patch["request"]["deny"]["body"]["multipart"][0]["name"] == "caption" and upload_patch["request"]["deny"]["body"]["form"]
+    assert upload_patch["request"]["deny"]["body"]["multipart"][0]["name"] == "description" and upload_patch["request"]["deny"]["body"]["form"]
     # The request that got past the first sort patch reached the application, and is denied by the revision.
     assert on_the_wire == {1: (200, False), 2: (403, True)}
     assert [item.verdict for item in receipts["F-001"].validations] == ["shield_bypassed", "shield_held"]
@@ -139,7 +139,7 @@ def test_the_whole_loop_against_a_real_platform_and_gateway(tmp_path: Path, sent
     assert revised["request"]["deny"] == SORT_SHAPE and revised["request"]["citations"]["external_finding_id"] == "F-001"
     assert run.summary["defenses"][0]["policy_id"] == revised["policy_id"] and run.summary["defenses"][0]["policy_revision"] == 3
     rules = {rule["rule_name"]: rule for rule in sentry.list_detection_rules(target, status="active")}
-    assert set(rules) == {"loop.sqli_items_sort_r2", "loop.sqli_upload_caption", "loop.idor_invoices"}
+    assert set(rules) == {"loop.sqli_items_sort_r2", "loop.sqli_upload_description", "loop.idor_invoices"}
     assert rules["loop.sqli_items_sort_r2"]["external_finding_id"] == "F-001"
     assert "[defence sqli_items_sort covers: F-001, F-002]" in rules["loop.sqli_items_sort_r2"]["reason"]
     # The grounding the team was given came from this Sentry.

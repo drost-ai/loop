@@ -80,10 +80,10 @@ class Program:
 # ---------------------------------------------------------------------------- the engagement
 
 
-def upload(caption: str, **more: Any) -> HTTPExchange:
+def upload(description: str, **more: Any) -> HTTPExchange:
     """A multipart upload with a binary file: its body cannot be carried as text."""
     return HTTPExchange(method="POST", path="/api/upload", content_type="multipart/form-data; boundary=XBOUND",
-                        body_base64=base64.b64encode(binary_multipart(caption)).decode("ascii"), **more)
+                        body_base64=base64.b64encode(binary_multipart(description)).decode("ascii"), **more)
 
 
 def proof(finding_id: str, base_url: str, **fields: Any) -> ExploitProof:
@@ -110,9 +110,9 @@ def shop_bundle(base_url: str) -> FindingsBundle:
                   exploit_sequence=(HTTPExchange(method="GET", path="/api/items", raw_query="sort=name%27%20OR%20%271%27%3D%271",
                                                  expected_status=200),),
                   benign_controls=(HTTPExchange(method="GET", path="/api/items", raw_query="sort=price_desc", expected_status=200),)),
-            proof("F-003", base_url, title="SQL injection through the caption of an upload", vuln_class="sqli", severity="critical",
-                  root_cause_notes="caption is concatenated into an INSERT.", impact_summary="Delayed the response by five seconds.",
-                  payload_carriers=(PayloadCarrier("body", "caption", "multipart/form-data field"),),
+            proof("F-003", base_url, title="SQL injection through the description of an upload", vuln_class="sqli", severity="critical",
+                  root_cause_notes="description is concatenated into an INSERT.", impact_summary="Delayed the response by five seconds.",
+                  payload_carriers=(PayloadCarrier("body", "description", "multipart/form-data field"),),
                   exploit_sequence=(upload("x'); SELECT pg_sleep(5)--", expected_status=200),),
                   benign_controls=(upload("sunset at the beach", expected_status=200),)),
             proof("F-004", base_url, title="Another customer's invoice can be read", vuln_class="idor", severity="high",

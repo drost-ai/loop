@@ -36,11 +36,11 @@ def sentry_match_bin() -> str:
     pytest.skip("sentry-match is not available: set SENTRY_MATCH_BIN, or check out Sentry beside this repository with Go installed")
 
 
-def binary_multipart(caption: str, boundary: str = "XBOUND") -> bytes:
+def binary_multipart(description: str, boundary: str = "XBOUND") -> bytes:
     """A multipart upload with a text field and a binary file: bytes that are not valid UTF-8."""
     return b"".join([
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n".encode(),
-        caption.encode(),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\n".encode(),
+        description.encode(),
         f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n".encode(),
         bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xD8, 0xFE, 0x00, 0x80]),
         f"\r\n--{boundary}--\r\n".encode(),

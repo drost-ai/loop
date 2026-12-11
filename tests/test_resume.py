@@ -19,7 +19,7 @@ from .test_engagement_outcomes import ONE_READER, only, small_team, verdict
 BOTH = ["F-001", "F-002"]
 SIGNATURE = defence("sqli_items_sort", "G-001", BOTH, "loop.sqli_items_sort", SORT_SIGNATURE, SORT_SIGNATURE)
 SHAPED = defence("sqli_items_sort", "G-001", BOTH, "loop.sqli_items_sort_r2", SORT_SHAPE, SORT_SHAPE)
-COSTLY = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+COSTLY = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
 
 
 class Killed(BaseException):
@@ -196,23 +196,23 @@ def test_a_patch_is_renewed_before_a_validation_it_would_not_outlast(tmp_path: P
 
 
 def test_the_operator_accepts_a_cost_and_the_patch_is_enforced(tmp_path: Path, sentry_match_bin: str) -> None:
-    team = small_team(("F-003",), {"defenses/sqli_upload_caption.json": COSTLY})
+    team = small_team(("F-003",), {"defenses/sqli_upload_description.json": COSTLY})
     calls: list[tuple[str, int]] = []
     with StandIn(sentry_match_bin) as standin:
         bundle = only(shop_bundle(standin.url), "F-003")
         waiting = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=held(standin, calls))
         assert waiting.receipts["F-003"].final_state == "awaiting_operator" and calls == [] and not standin.enforced()
-        assert waiting.checkpoint["installed"]["sqli_upload_caption"]["awaiting_operator"] is True
+        assert waiting.checkpoint["installed"]["sqli_upload_description"]["awaiting_operator"] is True
 
-        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=waiting.run_id, accept=("sqli_upload_caption",),
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=waiting.run_id, accept=("sqli_upload_description",),
                              programs=nobody, shape=ONE_READER, verifier=held(standin, calls))
         receipt = run.receipts["F-003"]
         assert receipt.final_state == "enforced_verified" and receipt.costs_accepted is True and calls == [("F-003", 1)]
         assert receipt.availability_costs[0]["denies"] == "uploads larger than 65536 bytes" and receipt.action_mode == "enforce"
-        assert len(standin.enforced()) == 1 and run.checkpoint["accepted_costs"] == ["sqli_upload_caption"] and run.summary["awaiting_operator"] == []
+        assert len(standin.enforced()) == 1 and run.checkpoint["accepted_costs"] == ["sqli_upload_description"] and run.summary["awaiting_operator"] == []
         # The simulated patch gave way to the enforced one, and the attack is denied on the wire.
         assert standin.action(waiting.receipts["F-003"].action_id)["state"] == "revoked" and ("POST", "/api/upload", 403) in standin.requests
-        assert [rule["rule_name"] for rule in standin.rules] == ["loop.sqli_upload_caption"]
+        assert [rule["rule_name"] for rule in standin.rules] == ["loop.sqli_upload_description"]
 
 
 def test_a_finished_runs_patches_can_be_renewed(tmp_path: Path, sentry_match_bin: str) -> None:

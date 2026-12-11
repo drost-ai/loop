@@ -246,26 +246,26 @@ def test_a_patch_that_blocks_legitimate_use_on_the_wire_is_taken_off(tmp_path: P
 
 
 def test_a_defence_that_never_passes_is_not_installed_and_does_not_hold_up_the_others(tmp_path: Path, sentry_match_bin: str) -> None:
-    blind = defence("sqli_upload_caption", "G-002", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_PATTERN)
+    blind = defence("sqli_upload_description", "G-002", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_PATTERN)
     run, standin = engage(
         tmp_path, sentry_match_bin, ("F-001", "F-003", "F-004"),
-        first={"defenses/sqli_items_sort.json": SIGNATURE, "defenses/sqli_upload_caption.json": blind,
+        first={"defenses/sqli_items_sort.json": SIGNATURE, "defenses/sqli_upload_description.json": blind,
                "unaddressed.json": '[{"finding": "F-004", "reason": "the same request as legitimate use; no rule was written"}]'},
         verifier=lambda proof, round_, _spec, url: verdict(proof, round_, "shield_held", url))
     assert len(run.seen["sent_back"]) == 1 and "body:invalid_utf8" in run.seen["sent_back"][0]  # sent back once, as the shape allows
     states = {finding: receipt.final_state for finding, receipt in run.receipts.items()}
     assert states == {"F-001": "enforced_verified", "F-003": "not_addressed", "F-004": "not_addressed"}
-    assert "`sqli_upload_caption` does not pass Loop's check" in run.receipts["F-003"].notes and "invalid_utf8" in run.receipts["F-003"].notes
+    assert "`sqli_upload_description` does not pass Loop's check" in run.receipts["F-003"].notes and "invalid_utf8" in run.receipts["F-003"].notes
     assert "the same request as legitimate use" in run.receipts["F-004"].notes
     assert set(standin.active_rules()) == {"loop.sqli_items_sort"} and len(standin.enforced()) == 1
     assert run.summary["synthesis"]["uncovered"].keys() == {"F-003"} and run.summary["synthesis"]["unaddressed"].keys() == {"F-004"}
 
 
 def test_the_last_engineer_can_put_right_what_the_check_refuses(tmp_path: Path, sentry_match_bin: str) -> None:
-    blind = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_PATTERN)
-    seeing = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
-    run, standin = engage(tmp_path, sentry_match_bin, ("F-003",), first={"defenses/sqli_upload_caption.json": blind},
-                          repair={"defenses/sqli_upload_caption.json": seeing}, accept_availability_costs=True,
+    blind = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_PATTERN)
+    seeing = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+    run, standin = engage(tmp_path, sentry_match_bin, ("F-003",), first={"defenses/sqli_upload_description.json": blind},
+                          repair={"defenses/sqli_upload_description.json": seeing}, accept_availability_costs=True,
                           verifier=lambda proof, round_, _spec, url: verdict(proof, round_, "shield_held", url))
     assert len(run.seen["sent_back"]) == 1 and run.receipts["F-003"].final_state == "enforced_verified"
     # The upload's own bytes came back 403 from the gateway, and the legitimate upload went through.
@@ -275,31 +275,31 @@ def test_the_last_engineer_can_put_right_what_the_check_refuses(tmp_path: Path, 
 def test_a_patch_that_denies_legitimate_requests_waits_for_the_operator(tmp_path: Path, sentry_match_bin: str) -> None:
     """The upload patch denies every upload past the gateway's inspection limit, as its defence says.
     Whether closing the hole is worth that is the operator's to decide: until then nothing is denied."""
-    costly = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+    costly = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
     called = []
-    run, standin = engage(tmp_path, sentry_match_bin, ("F-003",), first={"defenses/sqli_upload_caption.json": costly},
+    run, standin = engage(tmp_path, sentry_match_bin, ("F-003",), first={"defenses/sqli_upload_description.json": costly},
                           verifier=lambda proof, *_: called.append(proof.finding_id))
     receipt = run.receipts["F-003"]
     assert receipt.final_state == "awaiting_operator" and receipt.action_mode == "simulate" and not standin.enforced()
     assert [action["mode"] for action in standin.actions] == ["simulate"] and standin.action(receipt.action_id)["state"] == "applied"
     assert receipt.availability_costs[0]["denies"] == "uploads larger than 65536 bytes" and receipt.costs_accepted is False
     assert "The patch is installed in simulate mode and denies nothing" in receipt.notes
-    assert f"drost-loop accept --run {receipt.loop_run_id} --defense sqli_upload_caption" in receipt.notes
+    assert f"drost-loop accept --run {receipt.loop_run_id} --defense sqli_upload_description" in receipt.notes
     assert called == [] and receipt.validations == ()  # nothing is enforced, so there is nothing to attack
     # The attack is not stopped meanwhile, and the receipt does not say that it is. Its rule detects it.
-    assert ("POST", "/api/upload", 403) not in standin.requests and set(standin.active_rules()) == {"loop.sqli_upload_caption"}
+    assert ("POST", "/api/upload", 403) not in standin.requests and set(standin.active_rules()) == {"loop.sqli_upload_description"}
     assert receipt.incident_id.startswith("in_")
     assert run.summary["awaiting_operator"] == [{
-        "defense": "sqli_upload_caption", "findings": ["F-003"], "costs": UPLOAD_COST,
-        "accept": f"drost-loop accept --run {receipt.loop_run_id} --defense sqli_upload_caption"}]
+        "defense": "sqli_upload_description", "findings": ["F-003"], "costs": UPLOAD_COST,
+        "accept": f"drost-loop accept --run {receipt.loop_run_id} --defense sqli_upload_description"}]
 
 
 def test_a_proof_that_lost_its_bytes_is_said_to_have_on_its_receipt(tmp_path: Path, sentry_match_bin: str) -> None:
-    seeing = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+    seeing = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
     with StandIn(sentry_match_bin) as standin:
         bundle = only(as_text(shop_bundle(standin.url), "F-003"), "F-003")
         run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER, accept_availability_costs=True,
-                             programs=small_team(("F-003",), {"defenses/sqli_upload_caption.json": seeing}),
+                             programs=small_team(("F-003",), {"defenses/sqli_upload_description.json": seeing}),
                              verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
     receipt = run.receipts["F-003"]
     assert receipt.final_state == "enforced_verified" and "the attack's exact bytes were never seen" in receipt.notes
