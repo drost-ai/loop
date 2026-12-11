@@ -17,12 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from .. import variants
-from ..contracts import ExploitProof, FindingsBundle, FindingValidation, HTTPExchange, ValidationReport
+from ..contracts import FindingsBundle, FindingValidation, HTTPExchange, ValidationReport
 from ..matcher import DEFAULT_MAX_INSPECT_BYTES
 from ..sentry_client import SentryClient
 from ..workbench import sanitize_case_id
 from . import trial
-from .trial import sample_label
 
 ACTIVE_ACTION_STATES_OVER = {"denied", "failed", "expired", "reverted", "superseded", "revoked"}
 
@@ -389,30 +388,3 @@ class Project:
         """A project file as text, from Loop's own copy: None if there is no such file."""
         raw = self.files.get(relative.strip().removeprefix("./").removeprefix(self.places.project + "/"))
         return None if raw is None else raw.decode("utf-8", errors="replace")
-
-
-def proof_samples(proof: ExploitProof) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """A proof's exploit requests and its benign controls, as matcher samples built from the bundle."""
-    return ([exchange.sample(sample_label("exploit", proof.finding_id, index)) for index, exchange in enumerate(proof.exploit_sequence)],
-            [exchange.sample(sample_label("benign", proof.finding_id, index)) for index, exchange in enumerate(proof.benign_controls)])
-
-
-def sequence_samples(kind: str, finding_id: str, exchanges: tuple[HTTPExchange, ...]) -> list[dict[str, Any]]:
-    return [exchange.sample(sample_label(kind, finding_id, index)) for index, exchange in enumerate(exchanges)]
-
-
-def restored(exchanges: tuple[HTTPExchange, ...]) -> tuple[HTTPExchange, ...] | None:
-    """A request sequence with the bytes its text bodies had lost put back as non-text bytes: None
-    when no body of it had lost any. A request whose body was whole is in it as it is."""
-    if not any(exchange.body_is_lossy() for exchange in exchanges):
-        return None
-    return tuple(exchange.with_lost_bytes_restored() if exchange.body_is_lossy() else exchange for exchange in exchanges)
-
-
-def with_binary_multipart(exchanges: tuple[HTTPExchange, ...]) -> tuple[HTTPExchange, ...] | None:
-    """A request sequence with a synthetic binary PNG sibling part added to any pure-UTF-8
-    multipart/form-data request: None when no request in the sequence is pure-UTF-8 multipart."""
-    upgraded = [exchange.with_binary_multipart_sibling() for exchange in exchanges]
-    if not any(item is not None for item in upgraded):
-        return None
-    return tuple(up if up is not None else orig for orig, up in zip(exchanges, upgraded, strict=True))

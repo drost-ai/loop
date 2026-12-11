@@ -45,6 +45,7 @@ class InstalledSnapshot:
     incident_id: str = ""
     expires_at: str = ""
     awaiting_operator: bool = False
+    same_patch: list[str] = field(default_factory=list)  # the earlier actions this one renewed, with the same patch
     live: dict[str, dict[str, int]] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
@@ -71,6 +72,7 @@ class InstalledSnapshot:
             incident_id=str(raw.get("incident_id") or ""),
             expires_at=str(raw.get("expires_at") or ""),
             awaiting_operator=bool(raw.get("awaiting_operator")),
+            same_patch=[str(action) for action in (raw.get("same_patch") or [])],
             live={str(finding): {str(key): int(value) for key, value in (counts or {}).items()} for finding, counts in (raw.get("live") or {}).items()},
             notes=[str(note) for note in (raw.get("notes") or [])],
         )

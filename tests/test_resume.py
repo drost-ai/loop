@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import datetime
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -177,22 +179,76 @@ def test_a_verdict_reached_while_the_patch_expired_is_no_verdict(tmp_path: Path,
         assert "No patch is in force for this finding now" in receipt.notes and "Resume the run to install the patch again" in receipt.notes
 
 
-def test_a_patch_is_renewed_before_a_validation_it_would_not_outlast(tmp_path: Path, sentry_match_bin: str) -> None:
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Loop's clock, which a test can set ahead: time passes while a red team attacks and a team revises."""
+    ahead = {"seconds": 0}
+    monkeypatch.setattr(LoopApplier, "_now", lambda self: datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=ahead["seconds"]))
+    return ahead
+
+
+def test_a_patch_is_renewed_before_an_attack_it_would_not_outlast(tmp_path: Path, sentry_match_bin: str, clock: dict) -> None:
+    """One patch for two findings, attacked one after the other. The first attack uses up most of
+    the patch's time, so the patch is renewed before the second: never during an attack, whose
+    verdict is on the action it began with."""
     team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE})
+    attacked: list[tuple[str, str]] = []
     with StandIn(sentry_match_bin) as standin:
-        standin.lifetime = 300  # the target lets a patch live five minutes; a validation may take most of an hour
+        standin.lifetime, standin.ahead = 300, clock  # the target lets a patch live five minutes, by the same clock
+
+        def verifier(proof, round_, _spec):
+            attacked.append((proof.finding_id, standin.enforced()[0]["action_id"]))
+            if proof.finding_id == "F-001":
+                clock["seconds"] = 280  # the attack on the first finding took most of them
+            return verdict(proof, round_, "shield_held", standin.url)
+
         bundle = only(shop_bundle(standin.url), "F-001", "F-002")
-        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=held(standin))
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=verifier)
         simulated, enforced, renewed = standin.actions
     assert (simulated["mode"], enforced["mode"], renewed["mode"]) == ("simulate", "enforce", "enforce")
+    # A fresh patch was not renewed before the first attack: it had all the time a patch is given here.
+    assert attacked == [("F-001", enforced["action_id"]), ("F-002", renewed["action_id"])]
     # The renewal is the next revision of the same policy, in one step: the patch was never off.
     assert renewed["renews"] == enforced["action_id"] and enforced["state"] == "superseded" and renewed["state"] == "applied"
     assert renewed["policy_id"] == enforced["policy_id"] and renewed["policy_revision"] == enforced["policy_revision"] + 1
     assert ("action.revoked", enforced["action_id"]) not in standin.events
-    receipt = run.receipts["F-001"]
-    assert receipt.final_state == "enforced_verified" and receipt.action_id == renewed["action_id"] and receipt.expires_at == renewed["expires_at"]
-    assert receipt.validations[-1].action_ids == (renewed["action_id"],)  # the verdict is on the action that was attacked
-    assert "The patch was renewed (it would expire in" in receipt.notes and f"action {enforced['action_id']} was replaced by {renewed['action_id']}" in receipt.notes
+    one, two = run.receipts["F-001"], run.receipts["F-002"]
+    assert two.final_state == "enforced_verified" and two.action_id == renewed["action_id"] and two.expires_at == renewed["expires_at"]
+    assert two.validations[-1].action_ids == (renewed["action_id"],)  # the verdict is on the action that was attacked
+    assert re.search(r"The patch was renewed \(it would expire in 1\d s, before a validation can end\)", two.notes) and f"action {enforced['action_id']} was replaced by {renewed['action_id']}" in two.notes
+    # The first finding's verdict was reached against the action the renewal replaced. It is the same patch,
+    # with no moment between the two: the verdict stands.
+    assert one.validations[-1].action_ids == (enforced["action_id"],) and one.final_state == "enforced_verified"
+    assert run.checkpoint["installed"]["sqli_items_sort"]["same_patch"] == [enforced["action_id"]]
+
+
+def test_a_patch_is_kept_in_force_while_the_team_revises(tmp_path: Path, sentry_match_bin: str, clock: dict) -> None:
+    """A revision takes the team longer than a patch lasts. The patch that is in force, bypassed
+    as it is, still stops what it stops: it is renewed while they work, and the revision then
+    takes its place in one step."""
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE}, revised={"defenses/sqli_items_sort.json": SHAPED})
+    with StandIn(sentry_match_bin) as standin:
+        standin.lifetime, standin.ahead = 300, clock
+
+        def verifier(proof, round_, _spec):
+            if (proof.finding_id, round_) == ("F-002", 1):
+                clock["seconds"] = 280  # the round's attacks are over, and so is most of the patch's time
+            return verdict(proof, round_, "shield_bypassed" if (proof.finding_id, round_) == ("F-001", 1) else "shield_held", standin.url)
+
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=verifier, keep_alive_seconds=0.02)
+        simulated, first, kept, trial, revised = standin.actions
+    # Renewed while the team revised, with the patch it had; then replaced by the revision. Each enforced action
+    # is the next revision of one policy and none was ever revoked: there was no moment without a patch.
+    assert kept["renews"] == first["action_id"] and kept["request"]["deny"] == first["request"]["deny"] == SORT_SIGNATURE
+    assert revised["renews"] == kept["action_id"] and revised["request"]["deny"] == SORT_SHAPE
+    assert [action["policy_revision"] for action in (simulated, first, kept, revised)] == [1, 2, 3, 4]
+    assert len({action["policy_id"] for action in (simulated, first, kept, revised)}) == 1
+    assert [action["state"] for action in (simulated, first, kept, revised)] == ["superseded", "superseded", "superseded", "applied"]
+    # The revision was simulated beside the patch in force before it took its place, and only that trial was taken off.
+    assert trial["mode"] == "simulate" and [event for event in standin.events if event[0] == "action.revoked"] == [("action.revoked", trial["action_id"])]
+    assert {finding: receipt.final_state for finding, receipt in run.receipts.items()} == {"F-001": "enforced_verified", "F-002": "enforced_verified"}
+    assert run.receipts["F-001"].defense_revision == 2 and run.receipts["F-001"].action_id == revised["action_id"]
 
 
 def test_the_operator_accepts_a_cost_and_the_patch_is_enforced(tmp_path: Path, sentry_match_bin: str) -> None:

@@ -33,6 +33,8 @@
   "on_exhausted_bypass": "keep",
   "allow_site_wide_patches": false,
   "accept_availability_costs": false,
+  "renew_margin_seconds": 600,
+  "keep_alive_seconds": 60,
   "operator_notes_file": "",
   "benign_samples_file": "",
   "api_schema_file": "",

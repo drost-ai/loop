@@ -154,6 +154,7 @@ class StandIn:
         self.verification = "verified"  # what Sentry's own probes say of an enforced action
         self.lifetime: int | None = None  # seconds an action lasts, when shorter than it asked for
         self.platform_matcher: str | None = None  # the body matcher it claims, when not the one it decides with
+        self.ahead = {"seconds": 0}  # how far its clock is ahead, for a test in which time passes
         self.by_key: dict[str, dict[str, Any]] = {}  # what each idempotency key created: asked again, it is given again
         self.rules: list[dict[str, Any]] = []
         self.actions: list[dict[str, Any]] = []
@@ -310,7 +311,7 @@ class StandIn:
                     return error(409, "action_state_conflict", "only an active action can be renewed")
             # A renewal is the next revision of the renewed action's policy; any other action has a policy of its own.
             lasts = min(int(body.get("duration_seconds") or 3600), self.lifetime or 10**9)
-            expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=lasts)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=lasts + self.ahead["seconds"])).strftime("%Y-%m-%dT%H:%M:%SZ")
             action = self.by_key[body["idempotency_key"]] = {
                       "action_id": f"ac_{len(self.actions) + 1:026d}", "mode": body["mode"], "state": "applied", "request": body,
                       "renews": body.get("renews") or "", "loop_run_id": body.get("loop_run_id") or "", "expires_at": expires,

@@ -168,8 +168,9 @@ What it proves is bounded. It tests a defence against the requests above. It doe
 
 **Validation.** For every finding with an enforced patch, Drost Adversarial is asked to attack it again (`run_bypass_verification`) and returns a `BypassVerdict`. Around each attack Loop asks Sentry for the actions that cover the finding:
 
-- A patch that would expire before a validation can end is renewed first (the next revision of the same policy, in one step).
+- A patch that would expire before the attack on a finding can end is renewed just before that attack (the next revision of the same policy, in one step), and never during one: a verdict is on the action its attack began with.
 - A verdict counts only if the same actions, at the same policy revisions, were in force before the attack and after it. Otherwise it is `not_validated`: a bypass found while there was no patch is not a bypass of the patch, and a hold is not a hold.
+- A verdict reached against an action stands for the actions that renew it: a renewal is the same patch, with no moment between the two. It does not stand for a patch that was installed again after it had lapsed.
 - `shield_held` from an attempt that says it was cut short (`attempt_complete: false`) is `inconclusive`.
 - The requests of a winning sequence are put to the matcher under the installed patch. One the patch denies, as it was recorded, is not the request that got through: the verdict stands, the record is marked (`inconsistent_requests`), and a revision is not told it already stops it.
 - Each verdict is recorded with the actions it was reached against, and written to the checkpoint before the next attack begins.
@@ -200,7 +201,7 @@ A receipt is written to `<state_dir>/receipts/` with `receipt_digest`, the SHA-2
 
 ### 5.2 Patch lifetime
 
-A patch lasts `duration_seconds` (at most what the grant allows; Sentry's ceiling is 24 hours) and then expires. Loop renews patches while an engagement runs. It does not keep them alive afterwards: `drost-loop renew --run <id>` renews every patch a run left in force, and is meant to be run on a schedule for as long as the patches are wanted. Every receipt gives `expires_at`. Loop does not know when the application's own code has been fixed.
+A patch lasts `duration_seconds` (at most what the grant allows; Sentry's ceiling is 24 hours) and then expires. A round of validation attacks the findings one after another, and a revision takes the team as long as it takes: either can outlast a patch. So while a run validates or revises, it looks at what it has enforced every `keep_alive_seconds` and renews a patch that is about to expire, unless that patch is under attack at that moment. A patch that is bypassed is kept in force too: it still stops what it stops, until its revision takes its place. Loop does not keep patches alive after a run: `drost-loop renew --run <id>` renews every patch a run left in force, and is meant to be run on a schedule for as long as the patches are wanted. Every receipt gives `expires_at`. Loop does not know when the application's own code has been fixed.
 
 ### 5.3 Interruption and resuming
 

@@ -128,6 +128,9 @@ class ApplierConfig:
     # A patch is renewed before a validation when it would expire before the validation can
     # end, with this much to spare.
     renew_margin_seconds: int = 600
+    # While a run validates or revises, which can take longer than a patch lasts, the patches it
+    # has enforced are looked at this often, and one that is about to expire is renewed.
+    keep_alive_seconds: float = 60.0
 
     def __post_init__(self) -> None:
         if self.desired_mode not in ("enforce", "simulate"):
@@ -152,6 +155,10 @@ class Installed:
     action_state: str = ""  # the action's state on Sentry, as last seen
     sentry_verification: str = ""  # Sentry's own verification of the action, by its own probes
     expires_at: str = ""  # when that action expires, as Sentry says
+    granted_seconds: float = 0.0  # how long Sentry gave the action when Loop created it: it may be less than was asked
+    # The actions this one renewed: the same patch, as earlier revisions of the same policy, with no
+    # moment between them. A verdict reached against one of them is a verdict on this patch.
+    same_patch: tuple[str, ...] = ()
     # In simulate mode because its defence declares legitimate requests the patch denies, and
     # the operator has not accepted that.
     awaiting_operator: bool = False
@@ -192,6 +199,17 @@ class Run:
     pending: list[str] | None = None  # findings still to validate in this round; None: not yet worked out
     phase: str = "synthesis"
     accepted_costs: set[str] = field(default_factory=set)  # defences whose declared costs the operator accepted
+    # Attacks in flight on each defence. A patch that is being attacked is not renewed: the verdict
+    # is on the action the attack began with. `renewing` orders renewals against that.
+    attacking: dict[str, int] = field(default_factory=dict)
+    renewing: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def _on_these(action_ids: Iterable[str], enforced: Iterable[Installed]) -> bool:
+    """Whether a verdict reached against these actions is a verdict on the patches that are enforced
+    now: each is the action in force or one it renewed, and every patch in force is among them."""
+    current = {old: inst.action_id for inst in enforced for old in (inst.action_id, *inst.same_patch)}
+    return {current.get(action, action) for action in action_ids} == {inst.action_id for inst in enforced}
 
 
 def _when(text: str) -> datetime | None:
@@ -355,7 +373,8 @@ class LoopApplier:
         inst = Installed(
             accepted=accepted, state=snap.state, rule_id=snap.rule_id, action_id=snap.action_id, mode=snap.mode, policy_id=snap.policy_id,
             policy_revision=snap.policy_revision, action_state=snap.action_state, sentry_verification=snap.sentry_verification,
-            expires_at=snap.expires_at, awaiting_operator=snap.awaiting_operator, preview_id=snap.preview_id, preview_state=snap.preview_state,
+            expires_at=snap.expires_at, awaiting_operator=snap.awaiting_operator, same_patch=tuple(snap.same_patch),
+            preview_id=snap.preview_id, preview_state=snap.preview_state,
             protected_violations=snap.protected_violations, incident_id=snap.incident_id, live=snap.live_checks(), notes=list(snap.notes))
         if inst.state == FAILED:
             run.notes.append(f"`{snap.name}` had not been installed when the run was interrupted. It is installed again.")
@@ -382,6 +401,11 @@ class LoopApplier:
         inst.expires_at = str(action.get("expires_at") or inst.expires_at or "")
         if action.get("policy_id"):
             inst.policy_id, inst.policy_revision = str(action["policy_id"]), int(action.get("policy_revision") or 0)
+
+    def _granted(self, inst: Installed) -> None:
+        """Note how long Sentry gave an action Loop has just created."""
+        if (expires := _when(inst.expires_at)) is not None:
+            inst.granted_seconds = max(0.0, (expires - self._now()).total_seconds())
 
     def _costs_accepted(self, spec: DefenseSpec) -> bool:
         return not spec.availability_costs or self.cfg.accept_availability_costs or spec.name in self.run.accepted_costs
@@ -412,10 +436,10 @@ class LoopApplier:
     def _counted(self, run: Run, finding: str) -> bool:
         """Whether this round already has a verdict on the finding that still stands: a bypass, or
         a hold reached against the actions that are in force now."""
-        now = {inst.action_id for inst in run.installed.values() if inst.state == ENFORCED and finding in inst.spec.finding_ids}
+        enforced = [inst for inst in run.installed.values() if inst.state == ENFORCED and finding in inst.spec.finding_ids]
         for item in reversed(run.validations.get(finding, [])):
             if item.round == run.round and item.verdict in ("shield_held", "shield_bypassed"):
-                return item.verdict == "shield_bypassed" or not item.action_ids or set(item.action_ids) == now
+                return item.verdict == "shield_bypassed" or not item.action_ids or _on_these(item.action_ids, enforced)
         return False
 
     async def _rounds(self, run: Run, fresh: set[str]) -> None:
@@ -439,8 +463,8 @@ class LoopApplier:
         while True:
             if run.pending:
                 self._checkpoint(phase="validate")
-                await self._renew_expiring(run)
-                await self._validate(run, list(run.pending), run.round)
+                async with self._kept_alive(run):
+                    await self._validate(run, list(run.pending), run.round)
                 run.pending = []
                 self._checkpoint(phase="validate")
             latest = [items[-1] for items in run.validations.values() if items]
@@ -452,7 +476,8 @@ class LoopApplier:
                 return
             log.warning("validation round %d: bypassed %s; the team revises", run.round, ", ".join(report.bypassed()))
             self._checkpoint(phase="revise")
-            run.result = await run.engagement.revise(report)
+            async with self._kept_alive(run):  # a revision can take longer than a patch lasts
+                run.result = await run.engagement.revise(report)
             run.synthesis_round = run.engagement.round
             run.notes += run.result.notes
             self._checkpoint(phase="install")
@@ -495,7 +520,7 @@ class LoopApplier:
             action_id=inst.action_id, mode=inst.mode, policy_id=inst.policy_id, policy_revision=inst.policy_revision,
             action_state=inst.action_state, sentry_verification=inst.sentry_verification, preview_id=inst.preview_id,
             preview_state=inst.preview_state, protected_violations=inst.protected_violations, incident_id=inst.incident_id,
-            expires_at=inst.expires_at, awaiting_operator=inst.awaiting_operator,
+            expires_at=inst.expires_at, awaiting_operator=inst.awaiting_operator, same_patch=list(inst.same_patch),
             live={finding: asdict(check) for finding, check in inst.live.items()}, notes=list(inst.notes))
 
     async def _observe(self, installed: dict[str, Installed]) -> None:
@@ -663,6 +688,7 @@ class LoopApplier:
                 return inst
             inst.state = ENFORCED
             self._seen(inst, applied)
+            self._granted(inst)
             await asyncio.sleep(cfg.policy_sync_wait_seconds)
             await self._check_on_the_wire(inst)
         except Exception as err:  # noqa: BLE001  one defence failing must not stop the others
@@ -963,21 +989,52 @@ class LoopApplier:
 
     # ------------------------------------------------------------------ lifetime
 
-    async def _renew_expiring(self, run: Run) -> None:
-        """Renew every enforced patch that would expire before a validation can end. A verdict on a
-        patch that expired during the attack is a verdict on nothing."""
-        cfg = self.cfg
-        need = cfg.bypass_max_duration_seconds + 1500 + cfg.renew_margin_seconds  # the longest Loop waits for a verdict, and a margin
-        now = datetime.now(timezone.utc)
-        for inst in run.installed.values():
-            expires = _when(inst.expires_at)
-            if inst.state != ENFORCED or not inst.action_id or expires is None:
-                continue
-            left = (expires - now).total_seconds()
-            if left >= need or left >= 0.9 * inst.spec.virtual_patch.duration_seconds:
-                continue  # long enough, or as long as a patch gets
-            await self._renew(inst, f"it would expire in {max(0, int(left))} s, before a validation can end")
-        self._checkpoint()
+    def _now(self) -> datetime:
+        return datetime.now(timezone.utc)
+
+    async def _renew_if_short(self, inst: Installed, need: float, why: str) -> bool:
+        """Renew an enforced patch that has less than `need` seconds left, unless it has nearly all
+        the time a patch is given here: a fresh one gains nothing by being renewed."""
+        expires = _when(inst.expires_at)
+        if inst.state != ENFORCED or not inst.action_id or expires is None:
+            return False
+        left = (expires - self._now()).total_seconds()
+        if left >= need or left >= 0.9 * (inst.granted_seconds or inst.spec.virtual_patch.duration_seconds):
+            return False
+        return await self._renew(inst, f"it would expire in {max(0, int(left))} s, {why}")
+
+    @contextlib.asynccontextmanager
+    async def _kept_alive(self, run: Run):
+        """While the body runs, keep what the run has enforced in force. A validation of several
+        findings and a revision by the team each take longer than a patch may last, and a patch
+        that runs out meanwhile leaves its findings open until somebody notices."""
+        stop = asyncio.Event()
+
+        async def keep() -> None:
+            every = max(0.01, self.cfg.keep_alive_seconds)
+            while True:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=every)
+                if stop.is_set():
+                    return
+                try:
+                    async with run.renewing:
+                        renewed = False
+                        for inst in list(run.installed.values()):
+                            if not run.attacking.get(inst.spec.name):  # a verdict is on the action its attack began with
+                                renewed |= await self._renew_if_short(inst, max(self.cfg.renew_margin_seconds, 3 * every), "while the run was still at work")
+                        if renewed:
+                            self._checkpoint()
+                except Exception as err:  # noqa: BLE001  the run goes on; a patch that expires is said to have, on its receipt
+                    log.warning("keeping the patches in force: %s: %s", type(err).__name__, err)
+
+        task = asyncio.create_task(keep())
+        try:
+            yield
+        finally:
+            # Not cancelled: a renewal that is under way is finished, so that no action is left that the run does not know.
+            stop.set()
+            await task
 
     async def _renew(self, inst: Installed, why: str) -> bool:
         """Put a fresh action in the place of a defence's action, with the same patch: the next
@@ -996,8 +1053,9 @@ class LoopApplier:
             inst.notes.append(f"The patch could not be renewed ({said}): it expires at {inst.expires_at}.")
             return False
         before = inst.action_id
-        inst.action_id = str(action["action_id"])
+        inst.action_id, inst.same_patch = str(action["action_id"]), (*inst.same_patch, before)
         self._seen(inst, applied)
+        self._granted(inst)
         inst.notes.append(f"The patch was renewed ({why}): action {before} was replaced by {inst.action_id}, which expires at {inst.expires_at}.")
         return True
 
@@ -1021,11 +1079,13 @@ class LoopApplier:
             spec = DefenseSpec.from_file(
                 json.loads(snap.accepted_text), bundle=ckpt.bundle, defense_id=defense_id(ckpt.bundle.engagement_id, name),
                 revision=snap.revision, desired_mode=settings.desired_mode, duration_seconds=settings.duration_seconds, synthesizer_mode="renewal")
-            inst = Installed(accepted=Accepted(spec, None, snap.accepted_text), state=snap.state, action_id=snap.action_id, mode=snap.mode or "enforce")
+            inst = Installed(accepted=Accepted(spec, None, snap.accepted_text), state=snap.state, action_id=snap.action_id, mode=snap.mode or "enforce",
+                             same_patch=tuple(snap.same_patch))
             entry["renewed"] = await self._renew(inst, "renewed by the operator")
             entry["why"] = "" if entry["renewed"] else inst.notes[-1]
             if entry["renewed"]:
                 snap.action_id, snap.policy_revision, snap.expires_at, snap.action_state = inst.action_id, inst.policy_revision, inst.expires_at, inst.action_state
+                snap.same_patch = list(inst.same_patch)
                 snap.notes.append(inst.notes[-1])
                 entry["action_id"], entry["expires_at"] = inst.action_id, inst.expires_at
         ckpt.save(self.runs_dir)
@@ -1060,11 +1120,26 @@ class LoopApplier:
             run.validations[item.finding_id] = [old for old in run.validations[item.finding_id] if old.round != round_] + [item]
             self._checkpoint(phase="validate")
 
+        # The longest Loop waits for a verdict, and a margin: a patch that would not last that long is renewed first.
+        need = self.cfg.bypass_max_duration_seconds + 1500 + self.cfg.renew_margin_seconds
+
         async def one(finding: str) -> None:
             # One at a time, as configured, and each verdict is recorded before the next attack begins:
             # an interruption loses at most the validation that was running.
             async with gate:
-                await attack(finding)
+                covering = self._covering(run.installed, finding)
+                async with run.renewing:
+                    for inst in covering:
+                        if not run.attacking.get(inst.spec.name):
+                            await self._renew_if_short(inst, need, "before a validation can end")
+                    for inst in covering:
+                        run.attacking[inst.spec.name] = run.attacking.get(inst.spec.name, 0) + 1
+                    self._checkpoint(phase="validate")
+                try:
+                    await attack(finding)
+                finally:
+                    for inst in covering:
+                        run.attacking[inst.spec.name] -= 1
 
         async def attack(finding: str) -> None:
             covering = self._covering(run.installed, finding)
@@ -1199,7 +1274,6 @@ class LoopApplier:
                 f"action {item.action_id} of `{item.spec.name}` is {item.action_state}" + (f" (it expired at {item.expires_at})" if item.action_state == "expired" else "")
                 for item in lapsed) + ". The detection rule remains. Resume the run to install the patch again.")
         elif enforced:
-            now = {item.action_id for item in enforced}
             replayed = live.exploit_replays > 0 and live.exploit_replays_blocked == live.exploit_replays
             if last is None or last.verdict in ("inconclusive", VALIDATION_NOT_RUN):
                 state = STATE_ENFORCED_UNVERIFIED
@@ -1209,7 +1283,7 @@ class LoopApplier:
                 state = STATE_ENFORCED_BYPASSED
                 notes.append("The patch is enforced and partial: Drost Adversarial still gets past it. "
                              + " ".join(last.technique_summary.split())[:600] + (f" {last.note}" if last.note else ""))
-            elif last.action_ids and set(last.action_ids) != now:
+            elif last.action_ids and not _on_these(last.action_ids, enforced):
                 state = STATE_ENFORCED_UNVERIFIED
                 notes.append("Drost Adversarial returned shield_held against an earlier installation of this patch (action "
                              + ", ".join(last.action_ids) + "). The action in force now was installed since and has not been attacked.")

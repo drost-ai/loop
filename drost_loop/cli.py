@@ -290,6 +290,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         sentry_max_inspect_bytes=max_inspect,
         accept_availability_costs=bool(cfg.get("accept_availability_costs", False)),
         renew_margin_seconds=int(cfg.get("renew_margin_seconds", 600)),
+        keep_alive_seconds=float(cfg.get("keep_alive_seconds", 60.0)),
     )
 
     # Load or obtain FindingsBundle (or load checkpoint when --resume is given)
