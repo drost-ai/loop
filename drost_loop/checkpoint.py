@@ -1,4 +1,11 @@
-"""Durable engagement checkpointing for `drost-loop run --resume <run_id>`."""
+"""What Loop keeps of a run so that it can be taken up again: `drost-loop run --resume <run_id>`.
+
+A checkpoint is what Loop believed when it last wrote it. It is not what stands on Sentry: a
+patch may have expired since, and a run killed while it was installing a defence has left
+actions the checkpoint never heard of. So a resumed run reads the checkpoint for what it had
+decided (the defences it accepted, the verdicts it was given) and asks Sentry for what is
+installed (`LoopApplier._restore`).
+"""
 from __future__ import annotations
 
 import json
@@ -15,6 +22,8 @@ from .contracts import (
 )
 
 FORMAT_RUN_CHECKPOINT = "drost.loop.run-checkpoint.v1"
+
+RUNNING, INTERRUPTED, FAILED, COMPLETED = "running", "interrupted", "failed", "completed"
 
 
 @dataclass
@@ -34,6 +43,8 @@ class InstalledSnapshot:
     preview_state: str = ""
     protected_violations: int = 0
     incident_id: str = ""
+    expires_at: str = ""
+    awaiting_operator: bool = False
     live: dict[str, dict[str, int]] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
@@ -58,25 +69,15 @@ class InstalledSnapshot:
             preview_state=str(raw.get("preview_state") or ""),
             protected_violations=int(raw.get("protected_violations") or 0),
             incident_id=str(raw.get("incident_id") or ""),
-            live={
-                str(fid): {str(k): int(v) for k, v in (lc or {}).items()}
-                for fid, lc in (raw.get("live") or {}).items()
-            },
-            notes=[str(n) for n in (raw.get("notes") or [])],
+            expires_at=str(raw.get("expires_at") or ""),
+            awaiting_operator=bool(raw.get("awaiting_operator")),
+            live={str(finding): {str(key): int(value) for key, value in (counts or {}).items()} for finding, counts in (raw.get("live") or {}).items()},
+            notes=[str(note) for note in (raw.get("notes") or [])],
         )
 
     def live_checks(self) -> dict[str, LiveCheck]:
-        return {
-            fid: LiveCheck(
-                exploit_replays=int(d.get("exploit_replays") or 0),
-                exploit_replays_blocked=int(d.get("exploit_replays_blocked") or 0),
-                exploit_replays_blocked_elsewhere=int(d.get("exploit_replays_blocked_elsewhere") or 0),
-                exploit_replay_errors=int(d.get("exploit_replay_errors") or 0),
-                benign_controls=int(d.get("benign_controls") or 0),
-                benign_controls_passed=int(d.get("benign_controls_passed") or 0),
-            )
-            for fid, d in self.live.items()
-        }
+        known = set(LiveCheck.__dataclass_fields__)
+        return {finding: LiveCheck(**{key: int(value) for key, value in counts.items() if key in known}) for finding, counts in self.live.items()}
 
 
 @dataclass
@@ -84,13 +85,13 @@ class RunCheckpoint:
     run_id: str
     case_id: str
     bundle: FindingsBundle
-    status: str = "running"  # running | completed | failed
-    phase: str = "synthesis"  # synthesis | install | validate | revise | done
-    round: int = 1
-    synthesis_round: int = 0
+    status: str = RUNNING  # running | interrupted | failed | completed
+    phase: str = "synthesis"  # synthesis | install | validate | revise | done: where the run was
+    round: int = 1  # the validation round the run is in
+    synthesis_round: int = 0  # the synthesis passes that have produced a set: 0 before the first
     baseline_blocked: list[str] = field(default_factory=list)
     baseline_unanswered: list[str] = field(default_factory=list)
-    accepted_texts: dict[str, dict[str, Any]] = field(default_factory=dict)  # name -> {"text": str, "revision": int}
+    accepted_texts: dict[str, dict[str, Any]] = field(default_factory=dict)  # the set that should be installed: name -> {"text", "revision"}
     changed: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
     unaddressed: dict[str, str] = field(default_factory=dict)
@@ -100,6 +101,8 @@ class RunCheckpoint:
     report: str = ""
     installed: dict[str, InstalledSnapshot] = field(default_factory=dict)
     validations: dict[str, list[FindingValidation]] = field(default_factory=dict)
+    pending: list[str] | None = None  # the findings still to validate in this round; None: not recorded
+    accepted_costs: list[str] = field(default_factory=list)  # defences whose declared costs the operator accepted
     notes: list[str] = field(default_factory=list)
     failure: str = ""
     updated_at: str = field(default_factory=utc_now_iso)
@@ -116,10 +119,7 @@ class RunCheckpoint:
             "synthesis_round": self.synthesis_round,
             "updated_at": utc_now_iso(),
             "bundle": self.bundle.to_dict(),
-            "baseline": {
-                "blocked": sorted(self.baseline_blocked),
-                "unanswered": sorted(self.baseline_unanswered),
-            },
+            "baseline": {"blocked": sorted(self.baseline_blocked), "unanswered": sorted(self.baseline_unanswered)},
             "accepted_texts": self.accepted_texts,
             "changed": sorted(self.changed),
             "removed": sorted(self.removed),
@@ -129,10 +129,9 @@ class RunCheckpoint:
             "final_message": self.final_message,
             "report": self.report,
             "installed": {name: snap.to_dict() for name, snap in self.installed.items()},
-            "validations": {
-                fid: [v.to_dict() for v in items]
-                for fid, items in self.validations.items()
-            },
+            "validations": {finding: [item.to_dict() for item in items] for finding, items in self.validations.items()},
+            "pending": self.pending,
+            "accepted_costs": sorted(self.accepted_costs),
             "notes": list(self.notes),
             "failure": self.failure,
         }
@@ -157,20 +156,19 @@ class RunCheckpoint:
         if raw.get("format") != FORMAT_RUN_CHECKPOINT:
             raise ValueError(f"Unexpected checkpoint format {raw.get('format')!r} in {path}")
         base = raw.get("baseline") or {}
+        pending = raw.get("pending")
         return cls(
             run_id=str(raw["run_id"]),
             case_id=str(raw["case_id"]),
             bundle=FindingsBundle.from_dict(raw["bundle"]),
-            status=str(raw.get("status") or "running"),
+            status=str(raw.get("status") or RUNNING),
             phase=str(raw.get("phase") or "synthesis"),
             round=int(raw.get("round") or 1),
             synthesis_round=int(raw.get("synthesis_round") or 0),
             baseline_blocked=[str(x) for x in (base.get("blocked") or [])],
             baseline_unanswered=[str(x) for x in (base.get("unanswered") or [])],
-            accepted_texts={
-                str(name): {"text": str(v["text"]), "revision": int(v.get("revision") or 1)}
-                for name, v in (raw.get("accepted_texts") or {}).items()
-            },
+            accepted_texts={str(name): {"text": str(item["text"]), "revision": int(item.get("revision") or 1)}
+                            for name, item in (raw.get("accepted_texts") or {}).items()},
             changed=[str(x) for x in (raw.get("changed") or [])],
             removed=[str(x) for x in (raw.get("removed") or [])],
             unaddressed={str(k): str(v) for k, v in (raw.get("unaddressed") or {}).items()},
@@ -178,15 +176,11 @@ class RunCheckpoint:
             model_calls=int(raw.get("model_calls") or 0),
             final_message=str(raw.get("final_message") or ""),
             report=str(raw.get("report") or ""),
-            installed={
-                str(name): InstalledSnapshot.from_dict(snap)
-                for name, snap in (raw.get("installed") or {}).items()
-            },
-            validations={
-                str(fid): [FindingValidation.from_dict(x) for x in (items or [])]
-                for fid, items in (raw.get("validations") or {}).items()
-            },
-            notes=[str(n) for n in (raw.get("notes") or [])],
+            installed={str(name): InstalledSnapshot.from_dict(snap) for name, snap in (raw.get("installed") or {}).items()},
+            validations={str(finding): [FindingValidation.from_dict(x) for x in (items or [])] for finding, items in (raw.get("validations") or {}).items()},
+            pending=[str(x) for x in pending] if isinstance(pending, list) else None,
+            accepted_costs=[str(x) for x in (raw.get("accepted_costs") or [])],
+            notes=[str(note) for note in (raw.get("notes") or [])],
             failure=str(raw.get("failure") or ""),
             updated_at=str(raw.get("updated_at") or ""),
         )

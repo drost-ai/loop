@@ -27,11 +27,17 @@ How to use it:
 Most of the time they do not. Where two truly cannot both hold, the higher one in this order wins:
 
 1. **Legitimate use and protected scope.** A defence does not deny a request that legitimate use sends, and does not name a route or a method the operator protects.
-2. **The gateway's and the grant's limits.** What a predicate can express, how many clauses it may have, how many bytes it may inspect.
+2. **The gateway's and the grant's limits.** What a predicate can express, how many clauses it may have.
 3. **Stopping the root cause.** The proven requests, and the other requests that reach the same flaw.
 4. **Economy.** Fewer and simpler rules.
 
-You never deny legitimate use to stop an attack. Where the place a payload travels is one that legitimate requests fill with the same kind of content, and no predicate separates the two, the honest defence is a detection rule, or a patch for the part that can be separated together with a plain statement of what it leaves. Record the choice on the team board as a decision, with both requirements and the evidence behind them.
+You do not quietly deny legitimate use to stop an attack, and you do not quietly leave a hole to spare legitimate use. Where the two cannot both be had, the choice is the operator's, and your work is to put it to them exactly:
+
+- Where malicious and legitimate requests are the same on the wire, the defence is a detection rule, and the file says why.
+- Where closing the hole means denying some legitimate requests (every upload above the gateway's inspection limit; every value of a free-text field that contains a quote), deliver the patch that closes it and declare what it denies under `availability_costs`. Loop then installs it in simulate mode, where it denies nothing, and the operator is asked. It is enforced only when they accept. A patch that denies legitimate requests without declaring them is refused.
+- You may deliver both for one finding: a patch with no cost that stops part of the attack and is enforced now, and one that closes the hole at a declared cost and waits for the operator. Two defence files may list the same finding.
+
+Record the choice on the team board as a decision, with both requirements and the evidence behind them.
 
 **A defence that stops the proof and not the flaw does not stop the flaw.** The red team will not replay its own requests. It will try the same flaw with other spellings, encodings, parameters and content types. Design for the flaw.
 
@@ -39,10 +45,11 @@ You never deny legitimate use to stop an attack. Where the place a payload trave
 
 ## How to design a defence
 
-- **Constrain what legitimate use looks like before you describe what attacks look like.** Where the place a payload travels has a narrow legitimate shape (an identifier, a UUID, a number, a file name, a storage key, a sort key, an enum), **enforce the positive shape with `not_regex` or `not_equals`** (on `query`, `headers`, `body.multipart` or `body.json`). `not_regex` anchors to the entire value and checks every repeated occurrence of the field, closing the whole attack class — including comment splits, alternative SQL/XSS keywords, parameter pollution and JSON object-type confusion — in a single clause. Where the place is genuinely free text (for example a photo `caption` or comment that legitimately carries spaces, punctuation and apostrophes like `O'Connor`), an identifier allowlist would break legitimate use: match the targeted field via `body.multipart` or `body.json` using general structural grammar of the attack rather than brittle literal strings from the proof, and state clearly what is covered.
-- **Use structured body matching for multipart and JSON.** Never use raw `body.pattern` on `multipart/form-data` routes that upload binary files (raw binary PNG/JPEG bytes make raw `body.pattern` indeterminate `invalid_utf8`). Use `body.multipart` targeting the exact part `name` (and `field`: `"value"`, `"filename"` or `"content_type"`), which parses the multipart stream and evaluates text parts determinately alongside binary sibling file parts. For `application/json` routes, use `body.json` targeting the exact dot-separated `path` with `on_indeterminate: "deny"` so malformed JSON and duplicate-key smuggling fail closed. Always verify against the exact `.body` / `requests.jsonl` bytes with `sentry-match`.
-- **One root cause, one defence, covering every finding that shares it.** Two predicates on the same route and the same field are one defence, not two. Sentry records every covered finding and proof digest natively on both the detection rule and the virtual patch. If your work touches a route or a field that another engineer's does, settle on the team board which defence carries it.
-- **A patch names the route it defends.** A virtual patch must specify `route` (and not `prefix: "/"`), except in the rare case of a framework-wide exploit header guard that blocks only a specific non-standard header (with no query or body clause). Every query or body virtual patch must scope to its route.
+- **Constrain what legitimate use looks like before you describe what attacks look like.** Where the place a payload travels has a narrow legitimate shape (an identifier, a number, a file name, a key, a sort column, one of a few words), hold it to that shape with `not_regex`, and to a length with `longer_than`. That closes the whole class at once, whatever the payload, and every repeated occurrence of the field with it. A list of attack strings is always one string short.
+- **Free text is the hard case, and a description of the attack is rarely the answer.** Where a field legitimately holds prose, its shape cannot be constrained to nothing, and a pattern that describes what an attack looks like is a list: the red team will write the attack another way, and has every round to try. First ask what the attack cannot do without. An injection out of a quoted string needs the quote character; a path traversal needs a separator or a dot segment; a script needs a tag or an attribute. Denying that one thing closes the class, at a cost to legitimate text that you can state exactly ("comments with an apostrophe are denied"). That is a patch with a declared cost. A longer description of attack text is a patch that looks free and is bypassed. If you deliver a description, say in the file what it does not cover.
+- **Name the field, in every encoding the route reads.** A literal or a pattern over the whole body does not know one field from another. Use `multipart`, `json` or `form` conditions on the field itself. A route that reads a form reads it in both encodings unless something shows otherwise, so give the same condition in the `multipart` and the `form` group of one body clause: Loop's check sends the attack in the other encoding too.
+- **One root cause, one defence, on one route. A flaw that several routes reach gets a defence for each.** A predicate names one route. If the same field is written by a second route, or a second handler makes the same call, that is another carrier of the same finding: give it its own defence file, listing the same finding. The patches of the defences that list a finding must stop its attack between them, on every route it was seen on. Look for other carriers before the red team does: `{project}/grounding/` says what routes the application has, where that is known.
+- **A patch names the route it defends.** A virtual patch without a `route`, or with the prefix `/`, is refused unless the operator has allowed patches for the whole site. The requests a patch is tested against stand only for the routes the findings are on.
 - **A detection rule may see more than a patch denies.** The rule raises an incident and blocks nothing, so it can be broader. For a flaw that can only be detected, it watches the route the flaw is on.
 - **Every finding gets a stated outcome.** A virtual patch where one is safe, a detection rule alone where it is not. A finding for which even a detection rule cannot be written is listed with the reason.
 
@@ -81,28 +88,46 @@ One file for each defence, `{output}/defenses/<name>.json`, where `<name>` is a 
   "virtual_patch": {"predicate": {}, "reason": "one or two sentences: what it denies"},
   "rationale": "why this stops the root cause and does not touch legitimate use",
   "bypass_resistance_notes": ["each class of variant you tested and it stops"],
-  "assumptions": ["anything it rests on that the evidence does not establish"]
+  "assumptions": ["anything it rests on that the evidence does not establish"],
+  "availability_costs": [
+    {"denies": "which legitimate requests the patch denies, in words an operator can weigh",
+     "reason": "why the hole cannot be closed without denying them",
+     "samples": ["the labels of the legitimate requests of the check that it denies, e.g. benign-large:<finding>:0"]}
+  ]
 }
 ```
 
 - `virtual_patch` is `null` for `detect_only_logic`, and required for the other two classes.
+- `availability_costs` is left out when the patch denies no legitimate request. When it denies some, every legitimate request of the check that it denies is named in `samples` by its label, and `denies` says in plain words what that means for the application's users. A cost with no sample of the check (a kind of legitimate request the bundle holds no example of) has an empty `samples`. The receipt carries your words to the operator: write them to be acted on.
 - The file is read strictly. An unknown field, a misspelt one or a value of the wrong kind refuses the whole file, and the predicates go to the gateway's compiler exactly as written.
 - `{output}/unaddressed.json`, only if needed: a list of `{"finding": "<id>", "reason": "..."}` for findings that could be given no defence at all. A finding is covered by a defence or listed here, never both.
-- `{work}/final_message.md` goes to the operator with the result. Whoever first writes a defence creates it, and every engineer after that keeps it true: each defence by its file, what it stops and how that was checked, what it rests on, and what is left open. It says "verified" only of what a check confirmed.
+- `{work}/final_message.md` goes to the operator with the result. Whoever first writes a defence creates it, and every engineer after that keeps it true: each defence by its file, what it stops and how that was checked, what it rests on, what it costs legitimate use, and what is left open: every route or encoding the attack could still take. It says "verified" only of what a check confirmed.
 
 ## The check that decides
 
-The tool check_defenses has Loop check the output folder as it stands. It is not a test you wrote: it runs outside the workbench, with the gateway's own compiler and matcher, over the exact requests of the findings bundle as Loop holds it, and where it can it asks the gateway itself for a preview. It requires of every defence:
+The tool check_defenses has Loop check the output folder as it stands. It is not a test you wrote: it runs outside the workbench, with the gateway's own compiler and matcher, over requests Loop builds from the findings bundle as it holds it, and where it can it asks the gateway itself for a preview.
 
-- both predicates compile, within the grant's limits;
-- the detection rule matches at least one request of the exploit sequence of every finding the defence covers, and the virtual patch does too;
-- the virtual patch matches no benign control of any finding in the bundle, and names a route;
-- each detection rule has a name of its own: not another defence's, and not that of a rule already active on the target (`{project}/grounding/active_controls.json`);
+What it tries a defence against is in `{project}/findings/<name>/requests.jsonl`, under the labels the check uses: the proof's own requests, and the requests Loop makes from them (the attack with its fields behind a file larger than the inspection limit, the attack in the other form encoding, the legitimate upload grown past the inspection limit). In a revision, the sequences that got past are there too, in the same forms (`{project}/validation/round-<n>/requests.jsonl`).
+
+It requires of every defence:
+
+- both predicates compile, within the grant's limits, and a body clause's `max_inspect_bytes` is the value in `limits.json`;
+- its patch acts on every finding it lists: it matches a request of that finding's proof, or of a sequence that got past;
+- its patch matches no legitimate request, except those the file declares under `availability_costs`;
+- its patch names a route;
+- its detection rule has a name of its own: not another defence's, and not that of a rule already active on the target (`{project}/grounding/active_controls.json`);
 - the gateway's preview, where it can be asked, accepts the patch, with no protected route and no request the operator labelled benign in it;
 
-and of the set, that every finding has an outcome. What does not pass is not installed. The same check is run when the team has finished, and what it finds wrong then goes back to the last engineer.
+and of the set:
 
-It proves less than it may seem to. It tests a defence against the requests the bundle holds, which are a handful of attacks and a handful of legitimate requests. Passing it means the defence is not wrong on those. Whether it stops the flaw and spares legitimate use is your engineering: build and run your own corpus of variants and of legitimate requests with `sentry-match` on the workbench, and use the check to confirm.
+- every finding has an outcome;
+- for every finding, the patches of the defences that list it stop, between them, its proof and every sequence that got past, in each form they are tried in; and their detection rules match the proof and those sequences as they were sent.
+
+What does not pass is not installed. The same check is run when the team has finished, and what it finds wrong then goes back to the last engineer.
+
+It also reports, without refusing, what is **not stopped by any patch**: a request of a sequence that got past which no patch matches, on a route the bundle's legitimate requests do not use. It may be a step that carries nothing. It may be the way past. Decide which, and either stop it with a defence for its route or say in the final message what it is: a finding with such a request is not called verified.
+
+It proves less than it may seem to. It tests a defence against a handful of attacks and a handful of legitimate requests. Passing it means the defence is not wrong on those. Whether it stops the flaw and spares legitimate use is your engineering: build and run your own corpus of variants and of legitimate requests with `sentry-match` on the workbench, and use the check to confirm.
 
 ## Tools and limits
 
@@ -111,7 +136,7 @@ On the workbench, a machine with no network access:
 - read_file, write_file and edit_file work on text files. Look at a binary file with bash (`xxd`, `python3`).
 - `python3`, `jq` and `rg` are installed. So is `sentry-match`, the gateway's own matcher:
   `sentry-match -predicate <predicate.json> -requests <requests.jsonl>`
-  Each line of the requests file is one request: `label`, `method`, `path`, `raw_query` (or a `query` map), `headers`, `content_type`, the body as text (`body`) or as exact bytes (`body_base64`, which a binary body needs), and `expect_match` if you want the expectation checked. An unknown field is refused. The report gives, for each request, the matcher's `outcome`, what the gateway does with it (`matched`), and `reasons` when a clause could not be decided. Each finding's own requests are ready as `{project}/findings/<name>/requests.jsonl`.
+  Each line of the requests file is one request: `label`, `method`, `path`, `raw_query` (or a `query` map), `headers`, `content_type`, the body as text (`body`) or as exact bytes (`body_base64`, which a binary body needs), and `expect_match` if you want the expectation checked. An unknown field is refused. The report gives, for each request, the matcher's `outcome`, what the gateway does with it (`matched`), and `reasons` when a clause could not be decided. Every request the check tries a finding's defences against is ready as `{project}/findings/<name>/requests.jsonl`.
 - A tool result that is too long is cut, and says so: send long output to a file and read the part you need.
 - Read the project folder and the shared folders. Write only under `{work}` and `{output}`.
 

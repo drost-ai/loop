@@ -31,10 +31,10 @@ from typing import Any
 
 from tess_core import SessionOptions, ToolDefinition, start_runtime
 
-from .contracts import DefenseSpec, FindingsBundle, ValidationReport
+from .contracts import DefenseSpec, FindingsBundle, FindingValidation, HTTPExchange, ValidationReport
 from .matcher import Matcher
 from .sentry_client import SentryClient
-from .team.checks import DefenseCheck, OutputCheck, defense_id, judge
+from .team.checks import DefenseCheck, OutputCheck, defense_id, judge, left_open
 from .team.pipeline import Shape, Team
 from .team.project import Grounding, Project
 from .trace import EngagementTrace
@@ -63,6 +63,14 @@ class SynthesizerSettings:
     duration_seconds: int = 3600
     allow_site_wide_patches: bool = False
     shape: Shape = field(default_factory=Shape)
+    # What the operator supplies, beyond what Sentry and the bundle say. `operator_notes`: what
+    # they say of the application and of what they accept, in their words. `operator_benign`:
+    # requests of legitimate use, tested as the bundle's benign controls are. `api_schema`: the
+    # application's API description (an OpenAPI document), so that the team can see every route
+    # that takes a field, not only the one a finding was proven on.
+    operator_notes: str = ""
+    operator_benign: tuple[HTTPExchange, ...] = ()
+    api_schema: dict[str, Any] | None = None
 
     def resolved_auth_path(self) -> Path | None:
         if self.provider_auth_path is not None:
@@ -85,6 +93,16 @@ class Accepted:
     spec: DefenseSpec
     check: DefenseCheck
     text: str  # the defence file as it was accepted
+
+
+@dataclass
+class LeftOpen:
+    """What the installed defences leave open, and what stood for legitimate use when they were judged."""
+
+    residuals: dict[str, list[str]] = field(default_factory=dict)  # by finding: requests that got past before and no patch stops
+    cautions: dict[str, list[str]] = field(default_factory=dict)  # by finding: forms of the attack nothing shows the route reads
+    legitimate_requests: int = 0
+    largest_legitimate_body: int = 0
 
 
 @dataclass
@@ -113,7 +131,8 @@ class EngagementSynthesis:
         shape = settings.shape
         readers = 1 if len(bundle.findings) == 1 else shape.readers
         self.engine, self.bundle, self.run_id = engine, bundle, run_id
-        self.project = Project(settings.cases_dir, bundle, grounding, readers=readers, case_id=case_id)
+        self.project = Project(settings.cases_dir, bundle, grounding, readers=readers, case_id=case_id, operator_notes=settings.operator_notes,
+                               operator_benign=settings.operator_benign, api_schema=settings.api_schema)
         self.project.stage(reuse_existing=reuse_existing)
         self.case_id = self.project.case_id
         self.trace = EngagementTrace(settings.state_dir / "traces", self.case_id)
@@ -153,18 +172,37 @@ class EngagementSynthesis:
         # Ensure the output folder in the workbench also holds the restored defence text for future revisions.
         await self.bench.write(path, text.encode("utf-8"))
         check = DefenseCheck(name=name, path=path, spec=spec, text=text)
-        from .team.project import proof_samples
-        benign: list[dict[str, Any]] = []
-        for proof in self.bundle.findings:
-            benign += proof_samples(proof)[1]
-            benign += [control.with_lost_bytes_restored().sample(f"benign-bytes:{proof.finding_id}:{at}")
-                       for at, control in enumerate(proof.benign_controls) if control.body_is_lossy()]
-            benign += [sib.sample(f"benign-multipart-bytes:{proof.finding_id}:{at}")
-                       for at, control in enumerate(proof.benign_controls)
-                       if (sib := control.with_binary_multipart_sibling()) is not None]
-        await judge(check, self.bundle, self.engine.matcher, self.project.grounding.limits, benign, self.team.bypasses,
-                    allow_site_wide=settings.allow_site_wide_patches)
+        await judge(check, self.team.context())
         return Accepted(spec=spec, check=check, text=text)
+
+    def learn(self, item: FindingValidation) -> None:
+        """Take in a verdict: a sequence that got past is from now on one every defence of its finding is held to."""
+        self.project.learn(item)
+
+    def legitimate(self, exchanges: tuple[HTTPExchange, ...]) -> None:
+        """Requests of legitimate use that a shield was seen to deny: from now on no patch may deny them."""
+        for exchange in exchanges:
+            if exchange not in self.project.operator_benign:
+                self.project.operator_benign.append(exchange)
+
+    def open_questions(self) -> list[dict[str, Any]]:
+        """What the readers could not settle from the evidence: the operator's to answer."""
+        return [{"group": group["group"], "findings": list(group.get("findings") or []), "question": str(group.get("subject") or "")}
+                for group in (self.team.board or []) if "open_question" in (group.get("kinds") or [])]
+
+    async def left_open(self, defenses: dict[str, Accepted], validations: list[FindingValidation]) -> LeftOpen:
+        """What these defences leave open, judged against every sequence that ever got past,
+        the last round's included."""
+        for item in validations:
+            self.learn(item)
+        ctx = self.team.context()
+        checks = []
+        for accepted in defenses.values():
+            check = DefenseCheck(name=accepted.spec.name, path="", spec=accepted.spec, text=accepted.text)
+            await judge(check, ctx)
+            checks.append(check)
+        residuals, cautions = left_open(checks, ctx)
+        return LeftOpen(residuals, cautions, len(ctx.benign), max((len(exchange.body_bytes()) for _label, exchange in ctx.benign), default=0))
 
     async def synthesize(self) -> SynthesisResult:
         """The first pass: readers, their cross-check, the board, then the engineers."""
@@ -178,10 +216,7 @@ class EngagementSynthesis:
         """A pass that answers Drost Adversarial's verdicts on what was installed."""
         held, bypassed = dict(self.current), set(report.bypassed())
         for item in report.findings:
-            if item.verdict == "shield_bypassed" and item.winning_bypass_sequence:
-                known = self.team.bypasses.setdefault(item.finding_id, [])
-                if item.winning_bypass_sequence not in known:  # a later report carries the same verdict again
-                    known.append(item.winning_bypass_sequence)
+            self.learn(item)
         self.project.add_validation(report)
         for name, accepted in held.items():
             # The defences as they are installed, for the team to compare with and to restore from.

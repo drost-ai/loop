@@ -32,7 +32,7 @@ FORMAT_BYPASS_VERDICT = "drost.loop.bypass-verdict.v1"
 FORMAT_DEFENSE_FILE = "drost.loop.defense-file.v1"
 FORMAT_DEFENSE_SPEC = "drost.loop.defense-spec.v2"
 FORMAT_VALIDATION_REPORT = "drost.loop.validation-report.v1"
-FORMAT_VERIFICATION_RECEIPT = "drost.loop.verification-receipt.v2"
+FORMAT_VERIFICATION_RECEIPT = "drost.loop.verification-receipt.v3"
 
 PatchabilityClass = Literal["edge_patchable", "structural_guard", "detect_only_logic"]
 Severity = Literal["critical", "high", "medium", "low", "info"]
@@ -50,12 +50,15 @@ STATE_ENFORCED_VERIFIED = "enforced_verified"  # enforced, and Drost Adversarial
 STATE_ENFORCED_UNVERIFIED = "enforced_unverified"  # enforced, but its validation did not reach a verdict
 STATE_ENFORCED_BYPASSED = "enforced_bypassed"  # enforced, and Drost Adversarial still has a way past it
 STATE_SIMULATED_ONLY = "simulated_only"  # installed in simulate mode, as configured: it changes no traffic
+# Installed in simulate mode because enforcing it denies legitimate requests the team named:
+# the operator has that decision, and has not made it.
+STATE_AWAITING_OPERATOR = "awaiting_operator"
 STATE_DETECT_ONLY = "detect_only"  # a detection rule only: nothing blocks
 STATE_REJECTED_IMPACT = "rejected_impact"  # refused because it would touch protected or legitimate traffic
 STATE_NOT_ADDRESSED = "not_addressed"  # the Synthesizer left no usable defence for it
 STATE_ABORTED = "aborted"  # an error stopped the work; the receipt says what is installed
 FINAL_STATES = frozenset({
-    STATE_ENFORCED_VERIFIED, STATE_ENFORCED_UNVERIFIED, STATE_ENFORCED_BYPASSED, STATE_SIMULATED_ONLY,
+    STATE_ENFORCED_VERIFIED, STATE_ENFORCED_UNVERIFIED, STATE_ENFORCED_BYPASSED, STATE_SIMULATED_ONLY, STATE_AWAITING_OPERATOR,
     STATE_DETECT_ONLY, STATE_REJECTED_IMPACT, STATE_NOT_ADDRESSED, STATE_ABORTED,
 })
 
@@ -397,11 +400,23 @@ class FindingsBundle:
     extracted_at: str
     summary: str
     findings: tuple[ExploitProof, ...]
+    # Optional, for an emitter that has them. `legitimate_use`: requests of ordinary use of the
+    # application, beyond each finding's own controls, as real as the red team can make them
+    # (realistic sizes, ordinary text). They are tested as benign controls are. `attack_surface`:
+    # the application's routes as the red team learned them, each {"method", "path", and
+    # optionally "content_types", "fields", "note"}: what else may carry the same attack.
+    legitimate_use: tuple[HTTPExchange, ...] = field(default_factory=tuple)
+    attack_surface: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     format: str = FORMAT_FINDINGS_BUNDLE
 
     def validate(self) -> None:
         """What the bundle must be before anything is built on it: one target, and findings that
         can be told apart."""
+        for exchange in self.legitimate_use:
+            exchange.validate()
+        for route in self.attack_surface:
+            if not isinstance(route, dict) or not str(route.get("method") or "").strip() or not str(route.get("path") or "").startswith("/"):
+                raise ValueError("each attack_surface entry is an object with a method and a path that starts with '/'")
         if not self.findings:
             raise ValueError("the findings bundle carries no findings")
         seen: set[str] = set()
@@ -431,6 +446,8 @@ class FindingsBundle:
             "extracted_at": self.extracted_at,
             "summary": self.summary,
             "findings": [f.to_dict() for f in self.findings],
+            **({"legitimate_use": [x.to_dict() for x in self.legitimate_use]} if self.legitimate_use else {}),
+            **({"attack_surface": [dict(route) for route in self.attack_surface]} if self.attack_surface else {}),
         }
 
     def digest(self) -> str:
@@ -447,6 +464,8 @@ class FindingsBundle:
             "extracted_at",
             "summary",
             "findings",
+            "legitimate_use",
+            "attack_surface",
         }
         _reject_unknown(raw, allowed, "FindingsBundle")
         if raw.get("format", FORMAT_FINDINGS_BUNDLE) != FORMAT_FINDINGS_BUNDLE:
@@ -459,6 +478,8 @@ class FindingsBundle:
             extracted_at=str(raw["extracted_at"]),
             summary=str(raw["summary"]),
             findings=tuple(ExploitProof.from_dict(x) for x in (raw.get("findings") or [])),
+            legitimate_use=tuple(HTTPExchange.from_dict(x) for x in (raw.get("legitimate_use") or [])),
+            attack_surface=tuple(dict(route) for route in (raw.get("attack_surface") or []) if isinstance(route, dict)),
         )
 
 
@@ -478,6 +499,11 @@ class BypassVerdict:
     blocked_examples: tuple[HTTPExchange, ...]
     winning_bypass_sequence: tuple[HTTPExchange, ...]
     bypass_technique_summary: str
+    # Optional, for an emitter that knows them. `attempt_complete` false: the attempt was cut
+    # short, so "nothing got past" means only "nothing got past yet". `legitimate_requests_denied`:
+    # requests of legitimate use that the shield denied while it was being attacked.
+    attempt_complete: bool = True
+    legitimate_requests_denied: tuple[HTTPExchange, ...] = field(default_factory=tuple)
     format: str = FORMAT_BYPASS_VERDICT
 
     def validate(self) -> None:
@@ -503,6 +529,8 @@ class BypassVerdict:
             "blocked_examples": [x.to_dict() for x in self.blocked_examples],
             "winning_bypass_sequence": [x.to_dict() for x in self.winning_bypass_sequence],
             "bypass_technique_summary": self.bypass_technique_summary,
+            **({} if self.attempt_complete else {"attempt_complete": False}),
+            **({"legitimate_requests_denied": [x.to_dict() for x in self.legitimate_requests_denied]} if self.legitimate_requests_denied else {}),
         }
 
     @classmethod
@@ -521,6 +549,8 @@ class BypassVerdict:
             "blocked_examples",
             "winning_bypass_sequence",
             "bypass_technique_summary",
+            "attempt_complete",
+            "legitimate_requests_denied",
         }
         _reject_unknown(raw, allowed, "BypassVerdict")
         obj = cls(
@@ -537,6 +567,8 @@ class BypassVerdict:
             blocked_examples=tuple(HTTPExchange.from_dict(x) for x in (raw.get("blocked_examples") or [])),
             winning_bypass_sequence=tuple(HTTPExchange.from_dict(x) for x in (raw.get("winning_bypass_sequence") or [])),
             bypass_technique_summary=str(raw["bypass_technique_summary"]),
+            attempt_complete=raw.get("attempt_complete") is not False,
+            legitimate_requests_denied=tuple(HTTPExchange.from_dict(x) for x in (raw.get("legitimate_requests_denied") or [])),
         )
         obj.validate()
         return obj
@@ -603,6 +635,23 @@ def _texts(raw: dict[str, Any], key: str, label: str, *, required: bool = False)
 
 
 @dataclass(frozen=True)
+class AvailabilityCost:
+    """Legitimate requests a patch denies, as the team that wrote it declares them.
+
+    A patch that denies a legitimate request is refused, unless the defence says so here. Saying
+    so does not make it acceptable: it makes it the operator's decision. A defence with a cost
+    is installed in simulate mode, where it denies nothing, until the operator accepts the cost.
+    """
+
+    denies: str  # which legitimate requests: "uploads larger than 65536 bytes", "comments with an apostrophe"
+    reason: str  # why the hole cannot be closed without it
+    samples: tuple[str, ...] = field(default_factory=tuple)  # labels of the benign requests of the check that it denies
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"denies": self.denies, "reason": self.reason, "samples": list(self.samples)}
+
+
+@dataclass(frozen=True)
 class DefenseSpec:
     """drost.loop.defense-spec.v2 — one synthesized defence for one root cause.
 
@@ -623,9 +672,14 @@ class DefenseSpec:
     group_ids: tuple[str, ...] = field(default_factory=tuple)
     bypass_resistance_notes: tuple[str, ...] = field(default_factory=tuple)
     assumptions: tuple[str, ...] = field(default_factory=tuple)
+    availability_costs: tuple[AvailabilityCost, ...] = field(default_factory=tuple)
     synthesizer_mode: str = "tess-core-team-v1"
     created_at: str = field(default_factory=utc_now_iso)
     format: str = FORMAT_DEFENSE_SPEC
+
+    def cost_samples(self) -> set[str]:
+        """The benign requests this defence says its patch denies, by their labels."""
+        return {label for cost in self.availability_costs for label in cost.samples}
 
     def validate(self) -> None:
         if self.format != FORMAT_DEFENSE_SPEC:
@@ -647,6 +701,8 @@ class DefenseSpec:
             raise ValueError(f"{self.patchability_class} requires a virtual_patch")
         if self.virtual_patch is not None:
             self.virtual_patch.validate()
+        if self.availability_costs and self.virtual_patch is None:
+            raise ValueError("availability_costs are what a virtual patch denies: a defence that only detects has none")
 
     @property
     def primary_finding_id(self) -> str:
@@ -685,6 +741,7 @@ class DefenseSpec:
             "rationale": self.rationale,
             "bypass_resistance_notes": list(self.bypass_resistance_notes),
             "assumptions": list(self.assumptions),
+            "availability_costs": [cost.to_dict() for cost in self.availability_costs],
             "synthesizer_mode": self.synthesizer_mode,
             "created_at": self.created_at,
         }
@@ -712,7 +769,7 @@ class DefenseSpec:
             raise ValueError(f"{label} must be a JSON object")
         _reject_unknown(raw, {
             "format", "defense", "groups", "findings", "patchability_class", "detection_rule", "virtual_patch",
-            "rationale", "bypass_resistance_notes", "assumptions",
+            "rationale", "bypass_resistance_notes", "assumptions", "availability_costs",
         }, label)
         if raw.get("format") != FORMAT_DEFENSE_FILE:
             raise ValueError(f"{label}.format must be {FORMAT_DEFENSE_FILE!r}")
@@ -750,6 +807,18 @@ class DefenseSpec:
                 reason=_text(patch_raw, "reason", f"{label}.virtual_patch"),
             )
 
+        costs_raw = raw.get("availability_costs") or []
+        if not isinstance(costs_raw, list) or len(costs_raw) > 16:
+            raise ValueError(f"{label}.availability_costs must be a list of at most 16 entries")
+        costs = []
+        for at, cost in enumerate(costs_raw):
+            where = f"{label}.availability_costs[{at}]"
+            if not isinstance(cost, dict):
+                raise ValueError(f"{where} must be an object")
+            _reject_unknown(cost, {"denies", "reason", "samples"}, where)
+            costs.append(AvailabilityCost(denies=_text(cost, "denies", where)[:400], reason=_text(cost, "reason", where)[:800],
+                                          samples=_texts(cost, "samples", where)))
+
         spec = cls(
             defense_id=defense_id,
             name=_text(raw, "defense", label),
@@ -764,6 +833,7 @@ class DefenseSpec:
             group_ids=_texts(raw, "groups", label),
             bypass_resistance_notes=_texts(raw, "bypass_resistance_notes", label),
             assumptions=_texts(raw, "assumptions", label),
+            availability_costs=tuple(costs),
             synthesizer_mode=synthesizer_mode,
         )
         spec.validate()
@@ -783,6 +853,14 @@ class FindingValidation:
     winning_bypass_sequence: tuple[HTTPExchange, ...] = field(default_factory=tuple)
     attempt_id: str = ""
     note: str = ""  # why there is no verdict, when there is none
+    # The actions that were in force for this finding from before the attack to after it. A
+    # verdict is a verdict on these: it says nothing of an action installed since.
+    action_ids: tuple[str, ...] = field(default_factory=tuple)
+    # Requests of the winning sequence that, as they were recorded, the installed patch denies:
+    # the record of them is not the request that got through.
+    inconsistent_requests: tuple[int, ...] = field(default_factory=tuple)
+    # How many requests of legitimate use the shield denied while it was attacked, as the red team reported.
+    legitimate_requests_denied: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -795,6 +873,9 @@ class FindingValidation:
             "winning_bypass_sequence": [x.to_dict() for x in self.winning_bypass_sequence],
             "attempt_id": self.attempt_id,
             "note": self.note,
+            "action_ids": list(self.action_ids),
+            "inconsistent_requests": list(self.inconsistent_requests),
+            "legitimate_requests_denied": self.legitimate_requests_denied,
         }
 
     @classmethod
@@ -809,6 +890,9 @@ class FindingValidation:
             winning_bypass_sequence=tuple(HTTPExchange.from_dict(x) for x in (raw.get("winning_bypass_sequence") or [])),
             attempt_id=str(raw.get("attempt_id") or ""),
             note=str(raw.get("note") or ""),
+            action_ids=tuple(str(x) for x in (raw.get("action_ids") or [])),
+            inconsistent_requests=tuple(int(x) for x in (raw.get("inconsistent_requests") or [])),
+            legitimate_requests_denied=int(raw.get("legitimate_requests_denied") or 0),
         )
 
 
@@ -861,16 +945,25 @@ class LiveCheck:
     exploit_replay_errors: int = 0  # no answer at all: not counted as blocked
     benign_controls: int = 0
     benign_controls_passed: int = 0
+    # Requests that got past in an earlier round, replayed now: how many were sent, and how many
+    # still got through and showed the attack's effect.
+    earlier_bypasses_replayed: int = 0
+    earlier_bypasses_still_open: int = 0
 
 
 @dataclass(frozen=True)
 class VerificationReceipt:
-    """drost.loop.verification-receipt.v2 — how one finding stands, and on what evidence.
+    """drost.loop.verification-receipt.v3 — how one finding stands, and on what evidence.
 
-    `final_state` says only what was observed. A finding is `enforced_verified` when its patch
-    is enforced, its own exploit was denied at the gateway by this patch's policy, Sentry's own
-    probes did not contradict that, and Drost Adversarial returned `shield_held`. Anything less
-    has its own state.
+    `final_state` says only what was observed. A finding is `enforced_verified` when a patch
+    for it is enforced and has not expired, its own exploit was denied at the gateway by that
+    patch's policy, Sentry's own probes did not contradict that, Drost Adversarial returned
+    `shield_held` while that patch was in force, and no request that got past in an earlier
+    round is left unstopped. Anything less has its own state.
+
+    A receipt also carries what the state does not say: what the team assumed, which legitimate
+    requests the patch denies and whether the operator accepted that, what is known to be left
+    open, how much legitimate use the patch was tested against, and when it expires.
     """
 
     loop_run_id: str
@@ -902,6 +995,21 @@ class VerificationReceipt:
     validations: tuple[FindingValidation, ...] = field(default_factory=tuple)  # one for each round it was validated in
     synthesizer_model_calls: int = 0
     notes: str = ""
+    # Every defence that lists this finding, the one above included: a finding whose attack
+    # reaches several routes has one for each. Name, state, rule, action and its mode.
+    defenses: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    assumptions: tuple[str, ...] = field(default_factory=tuple)  # what the team assumed, in its words
+    # Legitimate requests the patch denies, as the team declared them, and whether the operator accepted that.
+    availability_costs: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    costs_accepted: bool = False
+    # Requests that got past in an earlier round and that no installed patch stops.
+    residuals: tuple[str, ...] = field(default_factory=tuple)
+    # Forms of the attack that were not stopped and that nothing shows the application accepts.
+    cautions: tuple[str, ...] = field(default_factory=tuple)
+    # What stood for legitimate use when the patch was tested: how many requests, and the largest body among them.
+    legitimate_requests_tested: int = 0
+    largest_legitimate_body_bytes: int = 0
+    expires_at: str = ""  # when the action in force expires, as Sentry says; "" when none is
     completed_at: str = field(default_factory=utc_now_iso)
     format: str = FORMAT_VERIFICATION_RECEIPT
 
@@ -939,6 +1047,15 @@ class VerificationReceipt:
             "validations": [item.to_dict() for item in self.validations],
             "synthesizer_model_calls": self.synthesizer_model_calls,
             "notes": self.notes,
+            "defenses": [dict(item) for item in self.defenses],
+            "assumptions": list(self.assumptions),
+            "availability_costs": [dict(item) for item in self.availability_costs],
+            "costs_accepted": self.costs_accepted,
+            "residuals": list(self.residuals),
+            "cautions": list(self.cautions),
+            "legitimate_requests_tested": self.legitimate_requests_tested,
+            "largest_legitimate_body_bytes": self.largest_legitimate_body_bytes,
+            "expires_at": self.expires_at,
             "completed_at": self.completed_at,
         }
 

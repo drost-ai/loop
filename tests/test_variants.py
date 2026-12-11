@@ -1,0 +1,87 @@
+"""The requests Loop derives from a bundle's requests, to test a defence against what the red
+team did not happen to send."""
+from __future__ import annotations
+
+import base64
+
+from drost_loop.contracts import HTTPExchange
+from drost_loop.variants import FORM, as_form, as_multipart, large_upload, media_type, parts_of, payload_behind_file, route_key
+
+BOUNDARY = "----WebKitFormBoundary7MA4YWxk"
+PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(range(256))
+
+
+def upload(note: str = "Thanks for the order.", *, file: bytes | None = PNG, in_headers: bool = False) -> HTTPExchange:
+    parts = [f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="note"\r\n\r\n{note}\r\n'.encode()]
+    if file is not None:
+        parts.append(f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="scan"; filename="scan.png"\r\nContent-Type: image/png\r\n\r\n'.encode() + file + b"\r\n")
+    parts.append(f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="kind"\r\n\r\ninvoice\r\n--{BOUNDARY}--\r\n'.encode())
+    ctype = f"multipart/form-data; boundary={BOUNDARY}"
+    return HTTPExchange(method="POST", path="/api/documents", body_base64=base64.b64encode(b"".join(parts)).decode(),
+                        **({"headers": {"content-type": ctype}} if in_headers else {"content_type": ctype}))
+
+
+def test_a_multipart_body_is_taken_apart_only_when_it_is_exactly_one() -> None:
+    boundary, parts = parts_of(upload())
+    assert boundary == BOUNDARY and [(part.name, part.is_file) for part in parts] == [("note", False), ("scan", True), ("kind", False)]
+    assert parts[1].content == PNG and parts[0].content == b"Thanks for the order."
+    whole = upload().body_bytes()
+    for broken in (whole[:-10], whole + b"trailing", whole.replace(b"\r\n", b"\n"), b"preamble\r\n" + whole, whole.replace(b'name="kind"', b"nothing")):
+        assert parts_of(HTTPExchange(method="POST", path="/x", content_type=f"multipart/form-data; boundary={BOUNDARY}",
+                                     body_base64=base64.b64encode(broken).decode())) is None
+    assert parts_of(HTTPExchange(method="POST", path="/x", content_type="application/json", body="{}")) is None
+    assert media_type(upload(in_headers=True)) == ("multipart/form-data", {"boundary": BOUNDARY})
+
+
+def test_a_large_upload_is_the_same_upload_with_a_larger_file() -> None:
+    limit = 65536
+    grown = large_upload(upload(), limit)
+    assert len(grown.body_bytes()) == 2 * limit + 1 and grown.path == "/api/documents"
+    _boundary, parts = parts_of(grown)
+    assert [part.name for part in parts] == ["note", "scan", "kind"] and parts[0].content == b"Thanks for the order." and parts[2].content == b"invoice"
+    assert parts[1].content.startswith(PNG) and b"\r\n" not in parts[1].content[len(PNG):]  # the growth cannot be read as a boundary
+    assert large_upload(upload(file=None), limit) is None  # nothing to grow: it is not an upload
+    assert large_upload(grown, limit) is None  # already past it
+    assert media_type(large_upload(upload(in_headers=True), limit))[0] == "multipart/form-data"
+
+
+def test_a_payload_is_put_behind_a_file_larger_than_the_inspection_limit() -> None:
+    limit = 4096
+    for original in (upload("x' OR 1=1"), upload("x' OR 1=1", file=None)):
+        hidden = payload_behind_file(original, limit)
+        _boundary, parts = parts_of(hidden)
+        assert parts[0].is_file and len(parts[0].content) >= limit + 1
+        assert [(part.name, part.content) for part in parts[1:]] == [("note", b"x' OR 1=1"), ("kind", b"invoice")]
+        assert hidden.body_bytes().index(b"x' OR 1=1") > limit  # the payload is beyond what is inspected
+    assert payload_behind_file(HTTPExchange(method="POST", path="/x", content_type=FORM, body="note=x"), limit) is None
+
+
+def test_the_same_fields_in_the_other_form_encoding() -> None:
+    form = as_form(upload("x' OR 1=1; --"))
+    assert media_type(form) == (FORM, {}) and form.body_bytes() == b"note=x%27+OR+1%3D1%3B+--&kind=invoice"
+    back = as_multipart(form)
+    assert [(part.name, part.content, part.is_file) for part in parts_of(back)[1]] == [("note", b"x' OR 1=1; --", False), ("kind", b"invoice", False)]
+    # A header-borne content type is changed where it is, so the request is not sent with two.
+    renamed = as_form(upload(in_headers=True))
+    assert renamed.headers == {"content-type": FORM} and renamed.content_type == ""
+    # Only what every framework reads the same way is re-encoded.
+    for body in ("note=a;b=c", "note=%zz", "", 'na"me=x'):
+        assert as_multipart(HTTPExchange(method="POST", path="/x", content_type=FORM, body=body)) is None, body
+    assert as_form(HTTPExchange(method="POST", path="/x", content_type="application/json", body='{"note":"x"}')) is None
+    binary_field = upload().body_bytes().replace(b"Thanks for the order.", b"\xff\xfe")
+    assert as_form(HTTPExchange(method="POST", path="/x", content_type=f"multipart/form-data; boundary={BOUNDARY}",
+                                body_base64=base64.b64encode(binary_field).decode())) is None
+
+
+def test_requests_of_one_route_have_one_key() -> None:
+    def key(method: str, path: str) -> tuple[str, str]:
+        return route_key(HTTPExchange(method=method, path=path))
+
+    assert key("POST", "/api/documents/629a26ac-2643-4ac9-8fce-5d1c0a4b7e11/publish") == ("POST", "/api/documents/{id}/publish")
+    assert key("GET", "/api/orders/1234") == key("GET", "/api/orders/98") == ("GET", "/api/orders/{id}")
+    assert key("GET", "/api/files/9f86d081884c7d659a2feaa0c55ad015") == ("GET", "/api/files/{id}")
+    assert key("GET", "/api/sessions/v0ogWj22z_UDj-kqQXn7R9j6HK7B") == ("GET", "/api/sessions/{id}")
+    # Words stay words, however long, and the method is part of the route.
+    assert key("GET", "/api/verification/submit") == ("GET", "/api/verification/submit")
+    assert key("GET", "/api/internationalisation-settings") == ("GET", "/api/internationalisation-settings")
+    assert key("POST", "/api/orders/1234") != key("PATCH", "/api/orders/1234")

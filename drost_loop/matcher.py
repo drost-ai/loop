@@ -22,9 +22,11 @@ from typing import Any, Protocol
 
 REQUIRED_FEATURES = (
     "body_base64",
+    "body_form",
     "body_json",
     "body_multipart",
     "conditions",
+    "field_length",
     "field_negation",
     "indeterminate_reason",
     "query_map_encoding",

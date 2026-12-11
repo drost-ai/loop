@@ -9,11 +9,12 @@ import os
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 from .adversarial_client import AdversarialLoopClient
 from .applier import ApplierConfig, LoopApplier
 from .checkpoint import RunCheckpoint
-from .contracts import FORMAT_FINDINGS_BUNDLE, ExploitProof, FindingsBundle
+from .contracts import FORMAT_FINDINGS_BUNDLE, ExploitProof, FindingsBundle, HTTPExchange
 from .envelope import (
     LoopPrivateIdentity,
     LoopPublicIdentity,
@@ -68,13 +69,26 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--findings-json", help="Path to a local findings-bundle.json or findings.jsonl file")
     src.add_argument("--resume", help="Resume an interrupted engagement run by its loop_run_id (e.g. lr_...)")
 
+    acc = sub.add_parser(
+        "accept",
+        help="Accept the availability cost a defence of a run declared, and enforce it. Without --defense: every defence that awaits it",
+    )
+    acc.add_argument("--config", required=True, help="Path to JSON loop configuration file")
+    acc.add_argument("--run", required=True, help="The run's loop_run_id (lr_...)")
+    acc.add_argument("--defense", action="append", default=[], help="A defence to accept the cost of; may be given more than once")
+    acc.add_argument("--bypass-seconds", type=int, default=None, help="Override bypass_max_duration_seconds from config")
+
+    ren = sub.add_parser("renew", help="Renew every patch a run left in force, before it expires")
+    ren.add_argument("--config", required=True, help="Path to JSON loop configuration file")
+    ren.add_argument("--run", required=True, help="The run's loop_run_id (lr_...)")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "workbench":
         return asyncio.run(_cmd_workbench(args))
     if args.cmd == "keygen":
         return _cmd_keygen(args)
-    if args.cmd == "run":
+    if args.cmd in ("run", "accept", "renew"):
         return asyncio.run(_cmd_run(args))
     return 1
 
@@ -106,8 +120,49 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+MAX_OPERATOR_FILE = 2 * 1024 * 1024
+
+
+def _text_file(path: Any, key: str) -> str:
+    """A file the operator names in the configuration, as text: "" when none is named."""
+    if not path:
+        return ""
+    raw = Path(str(path)).expanduser().read_bytes()
+    if len(raw) > MAX_OPERATOR_FILE:
+        raise RuntimeError(f"{key} is {len(raw):,} bytes: at most {MAX_OPERATOR_FILE:,}")
+    return raw.decode("utf-8")
+
+
+def _json_file(path: Any, key: str) -> dict[str, Any] | None:
+    text = _text_file(path, key)
+    if not text:
+        return None
+    loaded = json.loads(text)
+    if not isinstance(loaded, dict):
+        raise RuntimeError(f"{key} must hold a JSON object")
+    return loaded
+
+
+def _benign_samples(path: Any) -> tuple[HTTPExchange, ...]:
+    """Legitimate requests the operator supplies, one JSON object a line, in the form of a bundle's
+    HTTP exchange (`method`, `path`, `raw_query`, `headers`, `content_type`, `body` or `body_base64`)."""
+    text = _text_file(path, "benign_samples_file")
+    samples = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            samples.append(HTTPExchange.from_dict(json.loads(line)))
+        except (ValueError, KeyError, TypeError) as err:
+            raise RuntimeError(f"benign_samples_file line {number} is not a usable request: {err}") from None
+    return tuple(samples)
+
+
 async def _cmd_run(args: argparse.Namespace) -> int:
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    for name in ("discover", "remote_attempt_dir", "sealed_envelope", "findings_json", "resume", "discovery_seconds", "bypass_seconds"):
+        if not hasattr(args, name):
+            setattr(args, name, None)
 
     sentry = SentryClient(
         cfg["sentry_url"],
@@ -205,6 +260,9 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         duration_seconds=int(cfg.get("duration_seconds", 3600)),
         allow_site_wide_patches=bool(cfg.get("allow_site_wide_patches", False)),
         shape=shape,
+        operator_notes=_text_file(cfg.get("operator_notes_file"), "operator_notes_file"),
+        operator_benign=_benign_samples(cfg.get("benign_samples_file")),
+        api_schema=_json_file(cfg.get("api_schema_file"), "api_schema_file"),
     )
     max_inspect = int(cfg.get("sentry_max_inspect_bytes", DEFAULT_MAX_INSPECT_BYTES))
     # Sentry's own matcher, run here and nowhere else. Without one that reads exact request bytes
@@ -230,13 +288,31 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         ),
         on_exhausted_bypass=str(cfg.get("on_exhausted_bypass", "keep")),
         sentry_max_inspect_bytes=max_inspect,
+        accept_availability_costs=bool(cfg.get("accept_availability_costs", False)),
+        renew_margin_seconds=int(cfg.get("renew_margin_seconds", 600)),
     )
 
     # Load or obtain FindingsBundle (or load checkpoint when --resume is given)
     runs_dir = synth_settings.state_dir / "runs"
     resume_run_id: str | None = None
+    accept_costs: list[str] = []
     bundle: FindingsBundle | None = None
-    if args.resume:
+    if args.cmd == "renew":
+        applier = LoopApplier(sentry=sentry, synthesizer=SynthesizerEngine(synth_settings, sentry, matcher), cfg=applier_cfg,
+                              receipts_dir=synth_settings.state_dir / "receipts", runs_dir=runs_dir)
+        print(json.dumps({"loop_run_id": args.run, "renewed": await applier.renew_run(str(args.run).strip())}, indent=2))
+        return 0
+    if args.cmd == "accept":
+        # Accepting a cost is taking the run up again with that decision made.
+        resume_run_id = str(args.run).strip()
+        loaded_ckpt = RunCheckpoint.load(runs_dir, resume_run_id)
+        bundle = loaded_ckpt.bundle
+        waiting = [name for name, snap in loaded_ckpt.installed.items() if snap.awaiting_operator]
+        held_back = [name for name, item in loaded_ckpt.accepted_texts.items() if '"availability_costs"' in item["text"]]
+        accept_costs = list(args.defense) or sorted(set(waiting) | set(held_back))
+        if unknown := [name for name in accept_costs if name not in loaded_ckpt.accepted_texts]:
+            raise RuntimeError(f"run {resume_run_id} has no defence named {unknown}: it has {sorted(loaded_ckpt.accepted_texts)}")
+    elif args.resume:
         resume_run_id = str(args.resume).strip()
         loaded_ckpt = RunCheckpoint.load(runs_dir, resume_run_id)
         bundle = loaded_ckpt.bundle
@@ -309,15 +385,19 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             receipts_dir=synth_settings.state_dir / "receipts",
             runs_dir=runs_dir,
         )
-        receipts = await applier.process_findings_bundle(bundle, resume_run_id=resume_run_id)
+        receipts = await applier.process_findings_bundle(bundle, resume_run_id=resume_run_id, accept_costs=accept_costs)
     finally:
         await engine.stop()
 
     output = {
         "target_id": bundle.target_id,
         "engagement_id": bundle.engagement_id,
+        "loop_run_id": applier.run_id,
         "findings_count": len(bundle.findings),
         "states": {r.finding_id: r.final_state for r in receipts},
+        # What is the operator's to decide: a patch that waits for them, by the command that accepts it.
+        "awaiting_operator": sorted({f"drost-loop accept --config {args.config} --run {applier.run_id} --defense {r.defense_name}"
+                                     for r in receipts if r.final_state == "awaiting_operator"}),
         "receipts": [r.sealed() for r in receipts],
     }
     print(json.dumps(output, indent=2))

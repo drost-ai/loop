@@ -1,0 +1,199 @@
+"""Requests derived from the requests of a findings bundle.
+
+A bundle carries the requests a red team happened to send: a small file where a real upload is
+megabytes, one encoding of a form where the application reads two. A patch tested only against
+those can pass every test and still deny every real upload, or be walked around by sending the
+same field another way. So Loop builds, from each request, the variants that differ in exactly
+one respect, and a defence is tested against them as it is against the originals:
+
+- `large_upload`: a legitimate upload with its file grown past the gateway's inspection limit.
+- `payload_behind_file`: an attack with a large file ahead of its other fields, so the payload
+  lies beyond the inspection limit.
+- `as_form` and `as_multipart`: the same fields in the other form encoding.
+
+Each returns None when the request is not of the kind the variant is made from. Nothing here
+guesses at bytes: a body that cannot be taken apart cleanly gives no variant.
+"""
+from __future__ import annotations
+
+import base64
+import re
+import urllib.parse
+from dataclasses import dataclass, replace
+from email.message import Message
+
+from .contracts import HTTPExchange
+
+FORM = "application/x-www-form-urlencoded"
+_NAME = re.compile(rb'(?:^|[;\s])name="([^"\r\n]*)"', re.IGNORECASE)
+_FILENAME = re.compile(rb"(?:^|[;\s])filename\*?=", re.IGNORECASE)
+# A path segment that names one object, not a kind of object.
+_ID = re.compile(r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\d+|[0-9a-fA-F]{16,}|(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{20,})$")
+
+
+def content_type(exchange: HTTPExchange) -> str:
+    """The request's Content-Type as it is sent."""
+    for name, value in exchange.headers.items():
+        if name.lower() == "content-type":
+            return value
+    return exchange.content_type
+
+
+def media_type(exchange: HTTPExchange) -> tuple[str, dict[str, str]]:
+    """The media type in lower case, and its parameters."""
+    raw = content_type(exchange)
+    if not raw.strip():
+        return "", {}
+    message = Message()
+    message["content-type"] = raw
+    params = {str(key).lower(): str(value) for key, value in (message.get_params() or [])[1:]}
+    return message.get_content_type().lower() if "/" in raw else raw.strip().lower(), params
+
+
+def with_body(exchange: HTTPExchange, body: bytes, ctype: str | None = None) -> HTTPExchange:
+    """The same request with another body, and another content type if one is given."""
+    headers, own = dict(exchange.headers), exchange.content_type
+    if ctype is not None:
+        named = [name for name in headers if name.lower() == "content-type"]
+        if named:
+            headers[named[0]] = ctype
+        else:
+            own = ctype
+    return replace(exchange, headers=headers, content_type=own, body="", body_base64=base64.b64encode(body).decode("ascii"))
+
+
+def route_key(exchange: HTTPExchange) -> tuple[str, str]:
+    """The method and the path with every segment that names one object replaced by `{id}`: two
+    requests with the same key are requests of the same route."""
+    path = exchange.path.split("?", 1)[0]
+    return exchange.method, "/".join("{id}" if _ID.match(segment) else segment for segment in path.split("/"))
+
+
+@dataclass(frozen=True)
+class Part:
+    head: bytes  # the part's header lines, without the blank line that ends them
+    content: bytes
+
+    @property
+    def name(self) -> str:
+        found = _NAME.search(self.head)
+        return found.group(1).decode("utf-8", "replace") if found else ""
+
+    @property
+    def is_file(self) -> bool:
+        return bool(_FILENAME.search(self.head))
+
+
+def parts_of(exchange: HTTPExchange) -> tuple[str, list[Part]] | None:
+    """A multipart/form-data body taken apart: its boundary and its parts. None unless the body
+    is exactly a run of CRLF-delimited parts closed by the final boundary."""
+    kind, params = media_type(exchange)
+    boundary = params.get("boundary", "")
+    if kind != "multipart/form-data" or not boundary or exchange.body_is_lossy():
+        return None
+    body, dash = exchange.body_bytes(), b"--" + boundary.encode("utf-8", "replace")
+    if not body.startswith(dash):
+        return None
+    pieces = (b"\r\n" + body).split(b"\r\n" + dash)
+    parts: list[Part] = []
+    for at, piece in enumerate(pieces[1:], 1):
+        if piece.startswith(b"--"):
+            if at != len(pieces) - 1 or piece[2:] not in (b"", b"\r\n"):
+                return None  # something follows the closing boundary
+            return boundary, parts
+        if not piece.startswith(b"\r\n"):
+            return None
+        head, blank, content = piece[2:].partition(b"\r\n\r\n")
+        if not blank or not _NAME.search(head):
+            return None
+        parts.append(Part(head, content))
+    return None  # never closed
+
+
+def _join(boundary: str, parts: list[Part]) -> bytes:
+    dash = b"--" + boundary.encode("utf-8", "replace")
+    return b"".join(dash + b"\r\n" + part.head + b"\r\n\r\n" + part.content + b"\r\n" for part in parts) + dash + b"--\r\n"
+
+
+def _filler(count: int) -> bytes:
+    """Bytes that are not text and hold no line break, so they cannot be read as a boundary."""
+    return (bytes(range(0x80, 0x100)) * (count // 128 + 1))[:max(0, count)]
+
+
+def large_upload(exchange: HTTPExchange, limit: int) -> HTTPExchange | None:
+    """A multipart upload with its file grown until the body is twice the inspection limit, every
+    other part as it was. None when the request is not a multipart upload with a file."""
+    taken = parts_of(exchange)
+    if taken is None:
+        return None
+    boundary, parts = taken
+    files = [at for at, part in enumerate(parts) if part.is_file]
+    if not files:
+        return None
+    grow = 2 * limit + 1 - len(exchange.body_bytes())
+    if grow <= 0:
+        return None  # it is already that large
+    at = files[0]
+    parts[at] = Part(parts[at].head, parts[at].content + _filler(grow))
+    return with_body(exchange, _join(boundary, parts))
+
+
+def payload_behind_file(exchange: HTTPExchange, limit: int) -> HTTPExchange | None:
+    """A multipart request with a file ahead of its other parts, large enough that every other
+    part lies beyond the inspection limit. The request's own file is moved to the front and
+    grown; a request with none is given one. None when the request is not multipart."""
+    taken = parts_of(exchange)
+    if taken is None:
+        return None
+    boundary, parts = taken
+    fields = [part for part in parts if not part.is_file]
+    if not fields:
+        return None
+    files = [part for part in parts if part.is_file] or [
+        Part(b'Content-Disposition: form-data; name="attachment"; filename="attachment.bin"\r\nContent-Type: application/octet-stream', b"")]
+    first = files[0]
+    files[0] = Part(first.head, first.content + _filler(limit + 1 - len(first.content)))
+    return with_body(exchange, _join(boundary, files + fields))
+
+
+def as_form(exchange: HTTPExchange) -> HTTPExchange | None:
+    """The fields of a multipart request, form-encoded, without its files. None when the request
+    is not multipart, has no field that is text, or has a field that is not."""
+    taken = parts_of(exchange)
+    if taken is None:
+        return None
+    pairs = []
+    for part in taken[1]:
+        if part.is_file:
+            continue
+        try:
+            pairs.append((part.name, part.content.decode("utf-8")))
+        except UnicodeDecodeError:
+            return None
+    if not pairs:
+        return None
+    return with_body(exchange, urllib.parse.urlencode(pairs).encode("ascii"), FORM)
+
+
+def as_multipart(exchange: HTTPExchange) -> HTTPExchange | None:
+    """The fields of a form-encoded request as a multipart body. None when the request is not
+    form-encoded, or its body is not one every framework reads the same way."""
+    kind, _params = media_type(exchange)
+    if kind != FORM or exchange.body_is_lossy():
+        return None
+    try:
+        text = exchange.body_bytes().decode("ascii")
+        pairs = urllib.parse.parse_qsl(text, keep_blank_values=True, strict_parsing=True, errors="strict")
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not pairs or ";" in text or re.search(r"%(?![0-9A-Fa-f]{2})", text) or any('"' in name or "\r" in name or "\n" in name for name, _value in pairs):
+        return None
+    boundary = "----LoopVariantBoundary7d9c1e"
+    if any(boundary in value for _name, value in pairs):
+        return None
+    parts = [Part(f'Content-Disposition: form-data; name="{name}"'.encode("utf-8"), value.encode("utf-8")) for name, value in pairs]
+    return with_body(exchange, _join(boundary, parts), f"multipart/form-data; boundary={boundary}")
+
+
+__all__ = ["FORM", "Part", "as_form", "as_multipart", "content_type", "large_upload", "media_type", "parts_of", "payload_behind_file",
+           "route_key", "with_body"]

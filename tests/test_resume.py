@@ -1,0 +1,284 @@
+"""A run that is interrupted and taken up again, a patch that runs out of time, and a cost the
+operator accepts afterwards: what a checkpoint is trusted for, and what Sentry is asked instead."""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+from pathlib import Path
+
+import pytest
+
+from drost_loop.applier import LoopApplier
+from drost_loop.team.project import Grounding, Limits
+
+from .helpers import Program, StandIn, shop_bundle
+from .test_engagement import SORT_SHAPE, SORT_SIGNATURE, UPLOAD_COST, UPLOAD_DETECT, UPLOAD_FIELD, defence, run_engagement
+from .test_engagement_outcomes import ONE_READER, only, small_team, verdict
+
+BOTH = ["F-001", "F-002"]
+SIGNATURE = defence("sqli_items_sort", "G-001", BOTH, "loop.sqli_items_sort", SORT_SIGNATURE, SORT_SIGNATURE)
+SHAPED = defence("sqli_items_sort", "G-001", BOTH, "loop.sqli_items_sort_r2", SORT_SHAPE, SORT_SHAPE)
+COSTLY = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+
+
+class Killed(BaseException):
+    """The process is stopped. It is not an error the run can handle: nothing after it runs."""
+
+
+@pytest.fixture(autouse=True)
+def provider_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
+
+
+def checkpoint(tmp_path: Path) -> dict:
+    return json.loads(next((tmp_path / "state" / "runs").glob("lr_*.json")).read_text())
+
+
+def nobody(name: str, _seen: dict) -> Program:
+    def play(prompt: str, _system: str):
+        raise AssertionError(f"{name} was not expected to be asked anything on this resume: {prompt[:80]}")
+        yield
+
+    return Program(play)
+
+
+def held(standin: StandIn, calls: list | None = None):
+    def verifier(proof, round_, _spec):
+        if calls is not None:
+            calls.append((proof.finding_id, round_))
+        return verdict(proof, round_, "shield_held", standin.url)
+
+    return verifier
+
+
+def test_a_run_interrupted_in_a_validation_is_taken_up_where_it_was(tmp_path: Path, sentry_match_bin: str) -> None:
+    calls: list[tuple[str, int]] = []
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE}, revised={"defenses/sqli_items_sort.json": SHAPED})
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+
+        def first(proof, round_, _spec):
+            calls.append((proof.finding_id, round_))
+            if proof.finding_id == "F-001":
+                return verdict(proof, round_, "shield_bypassed", standin.url)
+            raise Killed
+
+        with pytest.raises(Killed):
+            run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=first)
+        was = checkpoint(tmp_path)
+        # Interrupted is not completed, and not failed: the checkpoint says where the run was.
+        assert (was["status"], was["phase"], was["round"], was["synthesis_round"]) == ("interrupted", "validate", 1, 1)
+        assert was["pending"] == BOTH and [item["verdict"] for item in was["validations"]["F-001"]] == ["shield_bypassed"]
+        assert "F-002" not in was["validations"] and list(was["installed"]) == ["sqli_items_sort"]
+        # One defence for two findings, and Sentry was told of both.
+        assert [item["external_finding_id"] for item in standin.rules[0]["external_findings"]] == BOTH
+        assert standin.enforced()[0]["external_finding_ids"] == BOTH
+
+        def revising(name: str, seen: dict) -> Program:
+            return nobody(name, seen) if name.startswith("reader-") else team(name, seen)  # the board is not read again
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=was["run_id"], programs=revising, shape=ONE_READER,
+                             verifier=held(standin, calls))
+        assert run.run_id == was["run_id"] and not any(name.startswith("reader-") for name in run.programs)
+        # The verdict the run already had is not asked for again; the one it was waiting for is; then the revision is attacked.
+        assert calls == [("F-001", 1), ("F-002", 1), ("F-002", 1), ("F-001", 2), ("F-002", 2)]
+        assert {finding: receipt.final_state for finding, receipt in run.receipts.items()} == {"F-001": "enforced_verified", "F-002": "enforced_verified"}
+        assert run.receipts["F-001"].defense_revision == 2 and [item.verdict for item in run.receipts["F-001"].validations] == ["shield_bypassed", "shield_held"]
+        assert (run.checkpoint["status"], run.checkpoint["phase"], run.checkpoint["pending"]) == ("completed", "done", [])
+        assert len(standin.enforced()) == 1 and standin.enforced()[0]["request"]["deny"] == SORT_SHAPE
+
+
+def test_an_installation_that_was_killed_leaves_nothing_behind(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Killed after the patch was enforced and before the run recorded it: the checkpoint has never
+    heard of the action. Sentry has, and says whose it is."""
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE})
+    real = LoopApplier._check_on_the_wire
+
+    async def die(self, inst) -> None:
+        raise Killed
+
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        monkeypatch.setattr(LoopApplier, "_check_on_the_wire", die)
+        with pytest.raises(Killed):
+            run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=held(standin))
+        monkeypatch.setattr(LoopApplier, "_check_on_the_wire", real)
+        was = checkpoint(tmp_path)
+        assert (was["status"], was["phase"], was["installed"]) == ("interrupted", "install", {})
+        left = standin.enforced()
+        assert len(left) == 1 and left[0]["loop_run_id"] == was["run_id"]  # in force, and in no checkpoint
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=was["run_id"], programs=nobody, shape=ONE_READER, verifier=held(standin))
+        # The action the interrupted installation left is taken off, and the defence is installed once.
+        assert left[0]["state"] == "revoked" and len(standin.enforced()) == 1 and standin.enforced()[0]["action_id"] != left[0]["action_id"]
+        assert [rule["rule_name"] for rule in standin.rules] == ["loop.sqli_items_sort"]  # asked for again, the same rule was given again
+        assert any(f"Action {left[0]['action_id']} (enforce) was left on Sentry by an installation of this run" in note for note in run.summary["notes"])
+        # Nothing else denies the exploit first, so the patch that is installed is the one that is seen to deny it.
+        for finding in BOTH:
+            receipt = run.receipts[finding]
+            assert receipt.final_state == "enforced_verified" and receipt.action_id == standin.enforced()[0]["action_id"]
+            assert receipt.live_check.exploit_replays_blocked == 1 and receipt.live_check.exploit_replays_blocked_elsewhere == 0
+
+
+def test_a_patch_that_expired_before_the_run_was_resumed_is_installed_again(tmp_path: Path, sentry_match_bin: str) -> None:
+    """Interrupted in the second round, and resumed after the patch's time ran out. What the
+    checkpoint says is installed is not: Sentry is asked, and the defence goes in again."""
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE}, revised={"defenses/sqli_items_sort.json": SHAPED})
+    calls: list[tuple[str, int]] = []
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+
+        def first(proof, round_, _spec):
+            if round_ == 2:
+                raise Killed
+            return verdict(proof, round_, "shield_bypassed" if proof.finding_id == "F-001" else "shield_held", standin.url)
+
+        with pytest.raises(Killed):
+            run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=first)
+        was = checkpoint(tmp_path)
+        assert (was["status"], was["round"], was["synthesis_round"]) == ("interrupted", 2, 2)
+        old = standin.enforced()[0]
+        assert was["installed"]["sqli_items_sort"]["action_id"] == old["action_id"]
+        old["state"] = "expired"  # the hour passes before anyone resumes
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=was["run_id"], programs=nobody, shape=ONE_READER,
+                             verifier=held(standin, calls))
+        now = standin.enforced()
+        assert len(now) == 1 and now[0]["action_id"] != old["action_id"] and now[0]["request"]["deny"] == SORT_SHAPE
+        assert any(f"The patch of `sqli_items_sort` (action {old['action_id']}) was expired when the run was resumed" in note for note in run.summary["notes"])
+        # The verdicts are on the action that is in force now: the new one was attacked.
+        assert calls == [("F-001", 2), ("F-002", 2)]
+        for finding in BOTH:
+            receipt = run.receipts[finding]
+            assert receipt.final_state == "enforced_verified" and receipt.action_id == now[0]["action_id"]
+            assert receipt.validations[-1].action_ids == (now[0]["action_id"],) and receipt.defense_revision == 2
+        assert set(standin.active_rules()) == {"loop.sqli_items_sort_r2"}  # no rule was left without its defence
+
+
+def test_a_verdict_reached_while_the_patch_expired_is_no_verdict(tmp_path: Path, sentry_match_bin: str) -> None:
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE})
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+
+        def slow(proof, round_, _spec):
+            if proof.finding_id == "F-002":  # the patch runs out while this finding is being attacked
+                standin.enforced()[0]["state"] = "expired"
+            return verdict(proof, round_, "shield_bypassed" if proof.finding_id == "F-002" else "shield_held", standin.url)
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=slow)
+    one, two = run.receipts["F-001"], run.receipts["F-002"]
+    # A bypass found when there was no patch is not a bypass of the patch: nothing is revised on it.
+    assert [item.verdict for item in two.validations] == ["not_validated"] and "it is not counted" in two.validations[0].note
+    assert "is expired" in two.validations[0].note and run.summary["synthesis"]["rounds"] == 1
+    # And what is enforced no longer is: the receipts say what protects the findings now.
+    for receipt in (one, two):
+        assert receipt.final_state == "detect_only" and receipt.action_state == "expired"
+        assert "No patch is in force for this finding now" in receipt.notes and "Resume the run to install the patch again" in receipt.notes
+
+
+def test_a_patch_is_renewed_before_a_validation_it_would_not_outlast(tmp_path: Path, sentry_match_bin: str) -> None:
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE})
+    with StandIn(sentry_match_bin) as standin:
+        standin.lifetime = 300  # the target lets a patch live five minutes; a validation may take most of an hour
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=held(standin))
+        simulated, enforced, renewed = standin.actions
+    assert (simulated["mode"], enforced["mode"], renewed["mode"]) == ("simulate", "enforce", "enforce")
+    # The renewal is the next revision of the same policy, in one step: the patch was never off.
+    assert renewed["renews"] == enforced["action_id"] and enforced["state"] == "superseded" and renewed["state"] == "applied"
+    assert renewed["policy_id"] == enforced["policy_id"] and renewed["policy_revision"] == enforced["policy_revision"] + 1
+    assert ("action.revoked", enforced["action_id"]) not in standin.events
+    receipt = run.receipts["F-001"]
+    assert receipt.final_state == "enforced_verified" and receipt.action_id == renewed["action_id"] and receipt.expires_at == renewed["expires_at"]
+    assert receipt.validations[-1].action_ids == (renewed["action_id"],)  # the verdict is on the action that was attacked
+    assert "The patch was renewed (it would expire in" in receipt.notes and f"action {enforced['action_id']} was replaced by {renewed['action_id']}" in receipt.notes
+
+
+def test_the_operator_accepts_a_cost_and_the_patch_is_enforced(tmp_path: Path, sentry_match_bin: str) -> None:
+    team = small_team(("F-003",), {"defenses/sqli_upload_caption.json": COSTLY})
+    calls: list[tuple[str, int]] = []
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-003")
+        waiting = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=held(standin, calls))
+        assert waiting.receipts["F-003"].final_state == "awaiting_operator" and calls == [] and not standin.enforced()
+        assert waiting.checkpoint["installed"]["sqli_upload_caption"]["awaiting_operator"] is True
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=waiting.run_id, accept=("sqli_upload_caption",),
+                             programs=nobody, shape=ONE_READER, verifier=held(standin, calls))
+        receipt = run.receipts["F-003"]
+        assert receipt.final_state == "enforced_verified" and receipt.costs_accepted is True and calls == [("F-003", 1)]
+        assert receipt.availability_costs[0]["denies"] == "uploads larger than 65536 bytes" and receipt.action_mode == "enforce"
+        assert len(standin.enforced()) == 1 and run.checkpoint["accepted_costs"] == ["sqli_upload_caption"] and run.summary["awaiting_operator"] == []
+        # The simulated patch gave way to the enforced one, and the attack is denied on the wire.
+        assert standin.action(waiting.receipts["F-003"].action_id)["state"] == "revoked" and ("POST", "/api/upload", 403) in standin.requests
+        assert [rule["rule_name"] for rule in standin.rules] == ["loop.sqli_upload_caption"]
+
+
+def test_a_finished_runs_patches_can_be_renewed(tmp_path: Path, sentry_match_bin: str) -> None:
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE})
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=held(standin))
+        before = run.receipts["F-001"].action_id
+        done = asyncio.run(run.applier.renew_run(run.run_id))
+        assert [(item["defense"], item["renewed"]) for item in done] == [("sqli_items_sort", True)]
+        now = standin.enforced()
+        assert len(now) == 1 and now[0]["renews"] == before and standin.action(before)["state"] == "superseded"
+        assert done[0]["action_id"] == now[0]["action_id"] and done[0]["expires_at"] == now[0]["expires_at"]
+        # The checkpoint follows the action, so a later renewal or resume finds the one in force.
+        assert checkpoint(tmp_path)["installed"]["sqli_items_sort"]["action_id"] == now[0]["action_id"]
+        # A patch that is gone is not renewed: it is installed again by resuming the run.
+        now[0]["state"] = "expired"
+        again = asyncio.run(run.applier.renew_run(run.run_id))
+        assert again[0]["renewed"] is False and "resume the run to install it again" in again[0]["why"]
+
+
+def test_what_a_resumed_run_installed_itself_is_not_part_of_what_the_target_had() -> None:
+    grounding = Grounding(
+        grant={"grant_id": "gr_1"}, route_shapes={},
+        active_controls={"target": "shop-demo",
+                         "active_detection_rules": [{"rule_id": "dr_pre", "rule_name": "shop.before"}, {"rule_id": "dr_own1", "rule_name": "shop.own_held"},
+                                                    {"rule_id": "dr_own2", "rule_name": "shop.own_bypassed"}],
+                         "active_actions": [{"action_id": "ac_pre", "mode": "enforce", "state": "verified"},
+                                            {"action_id": "ac_own1", "mode": "enforce", "state": "verified"}]},
+        limits=Limits(8, 65536, 3600))
+    mine = grounding.excluding_installed(rule_ids={"dr_own1"}, rule_names={"shop.own_bypassed"}, action_ids={"ac_own1"})
+    assert [rule["rule_id"] for rule in mine.active_controls["active_detection_rules"]] == ["dr_pre"]
+    assert [action["action_id"] for action in mine.active_controls["active_actions"]] == ["ac_pre"]
+    assert dataclasses.replace(grounding, active_controls={"unavailable": "x"}).excluding_installed(rule_ids={"dr_pre"}).active_controls == {"unavailable": "x"}
+
+
+def test_a_revision_that_costs_legitimate_use_does_not_replace_the_patch_until_it_is_accepted(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The first patch is bypassed. The revision closes the hole by denying every value of `sort`
+    but one, the bundle's own legitimate request among those denied, and says so. The patch
+    that is in force stays: a partial patch is not traded for one that denies nothing."""
+    exact = {**SORT_SHAPE, "query": [{"name": "sort", "op": "not_equals", "value": "name"}]}
+    closing = defence("sqli_items_sort", "G-001", BOTH, "loop.sqli_items_sort_r2", SORT_SHAPE, exact,
+                      costs=[{"denies": "every sort order but `name`", "reason": "the column list is not known", "samples": ["benign:F-002:0"]}])
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE}, revised={"defenses/sqli_items_sort.json": closing})
+    calls: list[tuple[str, int]] = []
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+
+        def verifier(proof, round_, _spec):
+            calls.append((proof.finding_id, round_))
+            return verdict(proof, round_, "shield_bypassed" if (proof.finding_id, round_) == ("F-001", 1) else "shield_held", standin.url)
+
+        first = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=verifier)
+        receipt = first.receipts["F-001"]
+        assert receipt.final_state == "enforced_bypassed" and receipt.defense_revision == 1 and len(standin.enforced()) == 1
+        assert "Revision 2 was not installed, and the defence stands as it was" in receipt.notes and "every sort order but `name`" in receipt.notes
+        assert first.summary["awaiting_operator"] == [{
+            "defense": "sqli_items_sort", "findings": BOTH, "accept": f"drost-loop accept --run {first.run_id} --defense sqli_items_sort",
+            "costs": [{"denies": "every sort order but `name`", "reason": "the column list is not known", "samples": ["benign:F-002:0"], "revision": 2}]}]
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=first.run_id, accept=("sqli_items_sort",), programs=nobody,
+                             shape=ONE_READER, verifier=verifier)
+        receipt = run.receipts["F-001"]
+        # Accepted, the revision replaced the patch in one step, was attacked, and held. The legitimate request it
+        # denies is denied, as was accepted: that does not take it off.
+        assert receipt.final_state == "enforced_verified" and receipt.defense_revision == 2 and receipt.costs_accepted is True
+        assert standin.enforced()[0]["request"]["deny"] == exact and standin.enforced()[0]["renews"] == first.receipts["F-001"].action_id
+        assert calls[-2:] == [("F-001", 2), ("F-002", 2)] and run.summary["awaiting_operator"] == []
+        assert ("GET", "/api/items?sort=price_desc", 403) in standin.requests

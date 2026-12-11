@@ -9,6 +9,7 @@ is what happens on the wire.
 from __future__ import annotations
 
 import base64
+import datetime
 import json
 import threading
 from collections.abc import Callable, Generator
@@ -151,6 +152,8 @@ class StandIn:
         # From this many actions on, Sentry admits no more (its rate limit).
         self.refuse_actions_from = refuse_actions_from
         self.verification = "verified"  # what Sentry's own probes say of an enforced action
+        self.lifetime: int | None = None  # seconds an action lasts, when shorter than it asked for
+        self.by_key: dict[str, dict[str, Any]] = {}  # what each idempotency key created: asked again, it is given again
         self.rules: list[dict[str, Any]] = []
         self.actions: list[dict[str, Any]] = []
         self.events: list[tuple[str, str]] = []  # what happened to each control, in order: (what, id)
@@ -226,7 +229,7 @@ class StandIn:
 
     @staticmethod
     def application(method: str, path: str, query: str, cookie: str) -> tuple[int, dict]:
-        if path == "/api/items":
+        if path in ("/api/items", "/api/products"):  # two lists sorted by the same code
             return 200, {"rows": ["3.45.1"] if "UNION" in query.upper() else ["camera"]}
         if path == "/api/upload" and method == "POST":
             return 200, {"ok": True}
@@ -274,8 +277,11 @@ class StandIn:
             return 200, {"preview_id": f"ip_{self.previews:026d}", "state": "insufficient", "reasons": ["hit_only capture keeps no baseline"],
                          "protected_violations": [{"kind": "route", "id": named}] if named in self.protected else [],
                          "labeled": {"benign_matched": []}}
+        if path in ("/v1/detection-rules", "/v1/actions") and body.get("idempotency_key") in self.by_key:
+            return 200, self.by_key[body["idempotency_key"]]
         if path == "/v1/detection-rules":
-            rule = {"rule_id": f"dr_{len(self.rules) + 1:026d}", "rule_name": body["rule_name"], "status": "active",
+            rule = self.by_key[body["idempotency_key"]] = {
+                    "rule_id": f"dr_{len(self.rules) + 1:026d}", "rule_name": body["rule_name"], "status": "active",
                     "severity": body["severity"], "predicate": body["predicate"], "external_finding_id": body.get("external_finding_id"),
                     "external_findings": body.get("external_findings") or [], "reason": body.get("reason")}
             self.rules.append(rule)
@@ -299,8 +305,11 @@ class StandIn:
                 if renewed["state"] not in ACTIVE:
                     return error(409, "action_state_conflict", "only an active action can be renewed")
             # A renewal is the next revision of the renewed action's policy; any other action has a policy of its own.
-            action = {"action_id": f"ac_{len(self.actions) + 1:026d}", "mode": body["mode"], "state": "applied", "request": body,
-                      "renews": body.get("renews") or "",
+            lasts = min(int(body.get("duration_seconds") or 3600), self.lifetime or 10**9)
+            expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=lasts)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            action = self.by_key[body["idempotency_key"]] = {
+                      "action_id": f"ac_{len(self.actions) + 1:026d}", "mode": body["mode"], "state": "applied", "request": body,
+                      "renews": body.get("renews") or "", "loop_run_id": body.get("loop_run_id") or "", "expires_at": expires,
                       "external_finding_id": body.get("external_finding_id") or "",
                       "external_finding_ids": body.get("external_finding_ids") or [],
                       "external_findings": (body.get("citations") or {}).get("external_findings") or [],

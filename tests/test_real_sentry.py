@@ -90,8 +90,10 @@ def test_the_whole_loop_against_a_real_platform_and_gateway(tmp_path: Path, sent
 
     run = run_engagement(tmp_path, real_sentry, sentry_match_bin, bundle, verifier=verifier, grant_id=real_sentry.grant_id,
                          grant_revision=real_sentry.grant_revision, policy_sync_wait_seconds=0.5, incident_wait_seconds=10.0,
-                         action_apply_wait_seconds=30.0)
+                         action_apply_wait_seconds=30.0, accept_availability_costs=True)
     assert run.summary["stopped_early"] == "" and run.summary["notes"] == []
+
+    sentry = SentryClient(real_sentry.url, real_sentry.token)
 
     # ------------------------------------------------ how each finding stands, on what the real gateway did
     receipts = run.receipts
@@ -106,17 +108,21 @@ def test_the_whole_loop_against_a_real_platform_and_gateway(tmp_path: Path, sent
         assert receipt.live_check.benign_controls == receipt.live_check.benign_controls_passed == 4
         assert receipt.notes == "" and receipt.action_mode == "enforce"
         assert receipt.sentry_verification == "verified" and receipt.action_state == "verified"  # Sentry's own probes agree
+        # Sentry says when the patch ends, and the verdict is on the very action that is in force.
+        assert receipt.expires_at.startswith("20") and receipt.validations[-1].action_ids == (receipt.action_id,)
         # A hit_only gateway's records are not a traffic baseline: Sentry says so, and the grant allows acting without one.
         assert receipt.impact_preview_state == "insufficient"
-    # The upload's patch matches bytes: the multipart body with a binary part was denied, and the legitimate upload was not.
-    assert receipts["F-003"].offline_check.exploit_exchanges_matched == 1
+    # The upload's patch names the caption as a field: the real gateway took the multipart body with its binary part
+    # apart, denied the attack and let the legitimate upload through. What the patch costs was declared and accepted.
+    assert receipts["F-003"].offline_check.exploit_exchanges_matched == 1 and receipts["F-003"].costs_accepted is True
+    upload_patch = next(action for action in sentry.list_actions(target) if action["action_id"] == receipts["F-003"].action_id)
+    assert upload_patch["request"]["deny"]["body"]["multipart"][0]["name"] == "caption" and upload_patch["request"]["deny"]["body"]["form"]
     # The request that got past the first sort patch reached the application, and is denied by the revision.
     assert on_the_wire == {1: (200, False), 2: (403, True)}
     assert [item.verdict for item in receipts["F-001"].validations] == ["shield_bypassed", "shield_held"]
     assert receipts["F-004"].action_id == "" and receipts["F-004"].incident_id.startswith("in_")
 
     # ------------------------------------------------ what stands on Sentry, as Sentry itself says
-    sentry = SentryClient(real_sentry.url, real_sentry.token)
     actions = {action["action_id"]: action for action in sentry.list_actions(target)}
     in_force = [action for action in actions.values() if action["state"] in ACTIVE]
     assert sorted(action["action_id"] for action in in_force) == sorted({receipts["F-001"].action_id, receipts["F-003"].action_id})

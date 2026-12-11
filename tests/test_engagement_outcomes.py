@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from drost_loop.contracts import BypassVerdict, ExploitProof, FindingsBundle
+from drost_loop.contracts import BypassVerdict, ExploitProof, FindingsBundle, HTTPExchange
 from drost_loop.team.pipeline import ENGINEER_FINISH, fill
 
 from .helpers import Program, StandIn, as_text, shop_bundle
@@ -22,7 +22,9 @@ from .test_engagement import (
     SHAPE,
     SORT_SHAPE,
     SORT_SIGNATURE,
-    UPLOAD_LITERAL,
+    UPLOAD_COST,
+    UPLOAD_DETECT,
+    UPLOAD_FIELD,
     UPLOAD_PATTERN,
     Run,
     defence,
@@ -244,7 +246,7 @@ def test_a_patch_that_blocks_legitimate_use_on_the_wire_is_taken_off(tmp_path: P
 
 
 def test_a_defence_that_never_passes_is_not_installed_and_does_not_hold_up_the_others(tmp_path: Path, sentry_match_bin: str) -> None:
-    blind = defence("sqli_upload_caption", "G-002", ["F-003"], "loop.sqli_upload_caption", UPLOAD_LITERAL, UPLOAD_PATTERN)
+    blind = defence("sqli_upload_caption", "G-002", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_PATTERN)
     run, standin = engage(
         tmp_path, sentry_match_bin, ("F-001", "F-003", "F-004"),
         first={"defenses/sqli_items_sort.json": SIGNATURE, "defenses/sqli_upload_caption.json": blind,
@@ -260,26 +262,127 @@ def test_a_defence_that_never_passes_is_not_installed_and_does_not_hold_up_the_o
 
 
 def test_the_last_engineer_can_put_right_what_the_check_refuses(tmp_path: Path, sentry_match_bin: str) -> None:
-    blind = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_LITERAL, UPLOAD_PATTERN)
-    seeing = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_LITERAL, UPLOAD_LITERAL)
+    blind = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_PATTERN)
+    seeing = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
     run, standin = engage(tmp_path, sentry_match_bin, ("F-003",), first={"defenses/sqli_upload_caption.json": blind},
-                          repair={"defenses/sqli_upload_caption.json": seeing},
+                          repair={"defenses/sqli_upload_caption.json": seeing}, accept_availability_costs=True,
                           verifier=lambda proof, round_, _spec, url: verdict(proof, round_, "shield_held", url))
     assert len(run.seen["sent_back"]) == 1 and run.receipts["F-003"].final_state == "enforced_verified"
     # The upload's own bytes came back 403 from the gateway, and the legitimate upload went through.
     assert ("POST", "/api/upload", 403) in standin.requests and standin.requests.count(("POST", "/api/upload", 200)) >= 2
 
 
+def test_a_patch_that_denies_legitimate_requests_waits_for_the_operator(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The upload patch denies every upload past the gateway's inspection limit, as its defence says.
+    Whether closing the hole is worth that is the operator's to decide: until then nothing is denied."""
+    costly = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+    called = []
+    run, standin = engage(tmp_path, sentry_match_bin, ("F-003",), first={"defenses/sqli_upload_caption.json": costly},
+                          verifier=lambda proof, *_: called.append(proof.finding_id))
+    receipt = run.receipts["F-003"]
+    assert receipt.final_state == "awaiting_operator" and receipt.action_mode == "simulate" and not standin.enforced()
+    assert [action["mode"] for action in standin.actions] == ["simulate"] and standin.action(receipt.action_id)["state"] == "applied"
+    assert receipt.availability_costs[0]["denies"] == "uploads larger than 65536 bytes" and receipt.costs_accepted is False
+    assert "The patch is installed in simulate mode and denies nothing" in receipt.notes
+    assert f"drost-loop accept --run {receipt.loop_run_id} --defense sqli_upload_caption" in receipt.notes
+    assert called == [] and receipt.validations == ()  # nothing is enforced, so there is nothing to attack
+    # The attack is not stopped meanwhile, and the receipt does not say that it is. Its rule detects it.
+    assert ("POST", "/api/upload", 403) not in standin.requests and set(standin.active_rules()) == {"loop.sqli_upload_caption"}
+    assert receipt.incident_id.startswith("in_")
+    assert run.summary["awaiting_operator"] == [{
+        "defense": "sqli_upload_caption", "findings": ["F-003"], "costs": UPLOAD_COST,
+        "accept": f"drost-loop accept --run {receipt.loop_run_id} --defense sqli_upload_caption"}]
+
+
 def test_a_proof_that_lost_its_bytes_is_said_to_have_on_its_receipt(tmp_path: Path, sentry_match_bin: str) -> None:
-    seeing = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_LITERAL, UPLOAD_LITERAL)
+    seeing = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
     with StandIn(sentry_match_bin) as standin:
         bundle = only(as_text(shop_bundle(standin.url), "F-003"), "F-003")
-        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER, accept_availability_costs=True,
                              programs=small_team(("F-003",), {"defenses/sqli_upload_caption.json": seeing}),
                              verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
     receipt = run.receipts["F-003"]
     assert receipt.final_state == "enforced_verified" and "the attack's exact bytes were never seen" in receipt.notes
     assert "exploit_sequence[0], benign_controls[0]" in receipt.notes and "Request bodies that lost their bytes" in run.programs["E1"].prompts[0]
+
+
+PRODUCTS_SHAPE = {**SORT_SHAPE, "route": {"path": {"op": "exact", "value": "/api/products"}}}
+# The same flaw on a second route: another list, sorted by the same code.
+SIBLING = HTTPExchange(method="GET", path="/api/products", raw_query="sort=name%27%20UNION%20SELECT%20sqlite_version()--",
+                       expected_status=200, expected_body_contains="3.45.1")
+
+
+def two_routes(tmp_path: Path, sentry_match_bin: str, revised: dict[str, str]) -> tuple[Run, StandIn]:
+    """One finding. The first attack on its patch gets through twice: by a spelling the patch misses,
+    and on another route the patch was never on. Then it gets through nothing."""
+    def verifier(proof, round_, _spec, url):
+        return verdict(proof, round_, "shield_bypassed" if round_ == 1 else "shield_held", url, bypass=(COMMENT_SPLIT, SIBLING))
+
+    return engage(tmp_path, sentry_match_bin, ("F-001",), revised=revised, verifier=verifier)
+
+
+def test_a_request_that_got_past_and_is_still_not_stopped_keeps_a_finding_unverified(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The revision closes the spelling and leaves the other route. The next attack finds nothing,
+    perhaps because it did not look there again. What got through once and is not stopped is known."""
+    run, standin = two_routes(tmp_path, sentry_match_bin, {"defenses/sqli_items_sort.json": SHAPED})
+    receipt = run.receipts["F-001"]
+    assert [item.verdict for item in receipt.validations] == ["shield_bypassed", "shield_held"] and receipt.defense_revision == 2
+    assert receipt.final_state == "enforced_unverified"
+    assert receipt.residuals == ("GET /api/products, request 1 of bypass sequence 1, is stopped by no patch.",)
+    assert "requests that got past in an earlier round are not stopped: GET /api/products" in receipt.notes
+    # The team was told while it worked, in the check's own report, and the operator in the summary.
+    assert "NOT STOPPED BY ANY PATCH" in run.summary["synthesis"]["check_report"] and "GET /api/products" in run.summary["synthesis"]["check_report"]
+    assert run.summary["left_open"]["residuals"] == {"F-001": list(receipt.residuals)}
+    # What the revision does stop of the earlier attack was replayed on the wire, and denied.
+    assert (receipt.live_check.earlier_bypasses_replayed, receipt.live_check.earlier_bypasses_still_open) == (1, 0)
+    assert ("GET", "/api/products?" + SIBLING.raw_query, 403) not in standin.requests  # a request no patch matches is not fired again
+
+
+def test_a_finding_whose_attack_reaches_two_routes_gets_a_defence_for_each(tmp_path: Path, sentry_match_bin: str) -> None:
+    other = defence("sqli_products_sort", "G-001", ["F-001"], "loop.sqli_products_sort", PRODUCTS_SHAPE, PRODUCTS_SHAPE)
+    run, standin = two_routes(tmp_path, sentry_match_bin, {"defenses/sqli_items_sort.json": SHAPED, "defenses/sqli_products_sort.json": other})
+    receipt = run.receipts["F-001"]
+    # The second defence stops nothing of the finding's own proof, which is on the other route. Between them they stop everything.
+    assert receipt.final_state == "enforced_verified" and receipt.residuals == () and receipt.defense_name == "sqli_items_sort"
+    assert [(item["name"], item["state"], item["action_mode"]) for item in receipt.defenses] == [
+        ("sqli_items_sort", "enforced", "enforce"), ("sqli_products_sort", "enforced", "enforce")]
+    assert sorted(action["request"]["deny"]["route"]["path"]["value"] for action in standin.enforced()) == ["/api/items", "/api/products"]
+    assert set(standin.active_rules()) == {"loop.sqli_items_sort_r2", "loop.sqli_products_sort"}
+    # Both requests that got past were replayed, each denied by the patch of its own route; and the verdict is on both actions.
+    assert (receipt.live_check.exploit_replays, receipt.live_check.exploit_replays_blocked) == (1, 1)
+    assert (receipt.live_check.earlier_bypasses_replayed, receipt.live_check.earlier_bypasses_still_open) == (2, 0)
+    assert sorted(receipt.validations[-1].action_ids) == sorted(action["action_id"] for action in standin.enforced())
+    assert ("GET", "/api/products?" + SIBLING.raw_query, 403) in standin.requests
+
+
+def test_a_recorded_bypass_that_the_patch_denies_is_said_to_be_a_faulty_record(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The red team reports a bypass, and the request it recorded is one the installed patch denies:
+    the record lost something on the way. The verdict stands; the record is not taken for what got through."""
+    proof_request = shop_bundle("http://x").finding("F-001").exploit_sequence
+    run, _standin = engage(tmp_path, sentry_match_bin, ("F-001",), max_rounds=1,
+                           verifier=lambda proof, round_, _spec, url: verdict(proof, round_, "shield_bypassed", url, bypass=proof_request))
+    receipt = run.receipts["F-001"]
+    assert receipt.final_state == "enforced_bypassed" and receipt.validations[0].inconsistent_requests == (0,)
+    assert "Request(s) 0 of the winning sequence, as recorded, are denied by the installed patch" in receipt.notes
+
+
+@pytest.mark.parametrize("case", ["cut short", "legitimate use denied"])
+def test_a_hold_that_is_not_a_clean_hold_is_not_a_verification(tmp_path: Path, sentry_match_bin: str, case: str) -> None:
+    benign = shop_bundle("http://x").finding("F-001").benign_controls
+
+    def verifier(proof, round_, _spec, url):
+        clean = verdict(proof, round_, "shield_held", url)
+        return dataclasses.replace(clean, attempt_complete=False) if case == "cut short" else dataclasses.replace(clean, legitimate_requests_denied=benign)
+
+    run, _standin = engage(tmp_path, sentry_match_bin, ("F-001",), verifier=verifier)
+    receipt = run.receipts["F-001"]
+    assert receipt.final_state == "enforced_unverified"
+    if case == "cut short":
+        assert receipt.validations[0].verdict == "inconclusive" and "The attempt was cut short before it was complete" in receipt.notes
+    else:
+        assert receipt.validations[0].verdict == "shield_held" and receipt.validations[0].legitimate_requests_denied == 1
+        assert "the shield denied legitimate requests while it was attacked" in receipt.notes and "GET /api/items" in receipt.notes
+        assert run.summary["legitimate_use_tested"]["requests"] == 2  # what was denied is from now on a request no patch may deny
 
 
 def test_a_model_that_never_answers_stops_the_engagement_with_nothing_installed(tmp_path: Path, sentry_match_bin: str) -> None:

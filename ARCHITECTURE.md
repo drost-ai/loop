@@ -60,7 +60,12 @@ One engagement is worked by one team ([drost_loop/team/](drost_loop/team/)), in 
 
 ### 3.1 What the team is given
 
-`project/` in the case folder: the brief (`task.md`), the bundle, each proof, the exact bytes of every request body, each proof's requests as `sentry-match` samples, and `grounding/`: the grant and its limits, the route shapes Sentry has seen (methods, paths, parameter names, content types; never a value), and the controls already installed. Where Sentry gave nothing, the file says so.
+`project/` in the case folder ([team/project.py](drost_loop/team/project.py)):
+
+- the brief (`task.md`), the bundle, each proof, and the exact bytes of every request body;
+- for each finding, `requests.jsonl`: every request Loop's check will try a defence against, as `sentry-match` samples under the check's own labels (section 4.1). What passes the team's own run of the matcher over them passes Loop's;
+- `grounding/`: the grant and its limits, the controls already installed, and the route shapes Sentry has seen. Route shapes are traffic, not legitimate traffic: the red team's requests are in them. Where Sentry gave nothing, the file says so. `attack_surface.json` and `api_schema.json`, where given, are the application's routes as the red team or the operator supplied them;
+- `operator/notes.md` and `legitimate/requests.jsonl`, where the operator supplied them (section 8).
 
 ### 3.2 Reading
 
@@ -86,39 +91,63 @@ Engineers get the same instructions and choose their own work. There is no lead.
 - **Staggered starts.** An engineer is started only when the one before has claimed, so it chooses against a board that shows what everyone before it took. Another is started only while defence groups are unclaimed, up to `team_max_engineers`, with `team_concurrent` at work at once.
 - **The last engineer.** When more than one has built, a last engineer starts after all the others have finished. It builds nothing new: it tests the whole set and repairs it.
 - **Budgets.** Each engineer has a budget of model calls. Every tool result ends with the count. At `team_engineer_warn` it is told to wrap up, and at `team_engineer_calls` it is stopped.
-- **Deliverables are files.** One `output/defenses/<name>.json` for each root cause (`drost.loop.defense-file.v1`): the findings it covers, its class, a detection rule, a virtual patch or `null`, the rationale and what it rests on. `output/unaddressed.json` lists findings that could be given nothing, with the reason. No tool takes a predicate as an argument.
+- **Deliverables are files.** One `output/defenses/<name>.json` for each root cause on each route it reaches (`drost.loop.defense-file.v1`): the findings it covers, its class, a detection rule, a virtual patch or `null`, the rationale, what it rests on, and the legitimate requests its patch denies, if any (`availability_costs`). `output/unaddressed.json` lists findings that could be given nothing, with the reason. No tool takes a predicate as an argument.
 - **`check_defenses`** is Loop's own check (section 4), which an engineer may ask for at any time.
 
 When the engineers have finished, Loop runs the check. What does not pass goes back to the last engineer with the report, a bounded number of times. What still does not pass is not installed, and the findings only it covered are reported `not_addressed` with the reasons.
 
 ### 3.5 Revision
 
-After a validation (section 5), a smaller team (`team_revise_engineers`, the last of them testing the revised set) works on the same team board, in a new pass. It is given the verdicts, the requests that got past a defence as exact bytes and as matcher samples, and the defence files as they are installed.
+After a validation (section 5), a smaller team works on the same team board, in a new pass: a builder for every defence that was bypassed (at least `team_revise_engineers` less one), and a last engineer who tests the revised set and builds none of it. It is given the verdicts, the requests that got past as exact bytes and as matcher samples in every form the check tries them in, and the defence files as they are installed.
 
-A revision changes only what the validation calls for. Loop compares the output with what is installed: a defence may change only if it covers a bypassed finding, as installed or as now written. Other changes go back to the last engineer to be undone, and whatever is still changed after that is not installed: the installed defence stays as it is. A revised defence must also match a request of every sequence that got past it.
+A revision changes only what the validation calls for. Loop compares the output with what is installed: a defence may change, or be added, only if it covers a bypassed finding. Other changes go back to the last engineer to be undone, and whatever is still changed after that is not installed: the installed defence stays as it is.
 
 ---
 
 ## 4. The Check That Decides
 
-[team/checks.py](drost_loop/team/checks.py), with Sentry's own compiler and matcher ([matcher.py](drost_loop/matcher.py)), in the `synthesizer` container. Of every defence file it requires:
+[team/checks.py](drost_loop/team/checks.py), with Sentry's own compiler and matcher ([matcher.py](drost_loop/matcher.py)), in the `synthesizer` container.
 
-- the file parses strictly: an unknown field or a value of the wrong kind refuses it, and nothing is repaired, renamed or dropped;
-- both predicates compile, within the grant's limits on clauses and on body bytes inspected;
-- the detection rule matches at least one request of the exploit sequence of every finding the defence covers, and the virtual patch does too;
-- the virtual patch matches no benign control of any finding in the bundle;
-- the virtual patch names a route, and not the prefix `/`: a deny for the whole site is never installed, because the requests a patch is tested against stand only for the routes the findings are on;
-- in a revision, both match a request of every sequence that got past the defence;
-- Sentry's impact preview, asked live, accepts the patch with no protected route and no operator-labelled benign request in it;
-- its detection rule has a name of its own.
+### 4.1 What a defence is tried against
 
-And of the set: every finding is covered by a defence that passes, or is listed in `unaddressed.json`.
+More than the bundle's requests ([team/trial.py](drost_loop/team/trial.py), [variants.py](drost_loop/variants.py)). A red team sends a small file where a real upload is megabytes, and one encoding of a form where the application may read two. A patch tested only on what was sent can pass every test and deny every real upload, or be walked around by sending the same field another way. So Loop makes, from each request, the requests that differ from it in one respect:
 
-A request body that arrived as text with U+FFFD in it, and no exact bytes, was binary on the wire and lost its bytes on the way: an emitter that does not send `body_base64` produces these. The text is valid UTF-8 and the real body was not, which is exactly what a body pattern cannot see. So such a request is tested twice: as the text that arrived, and with every U+FFFD put back as a byte that is not text. A patch must stop the exploit in both forms and spare the benign control in both. The brief tells the team which requests these are, and the finding's receipt says that the attack's exact bytes were never seen.
+| Label | What it is | What is asked |
+|---|---|---|
+| `exploit:…`, `bypass<k>:…` | The proof, and the kth sequence that got past the finding's defences | Stopped |
+| `…-padded:…` | The attack with its fields behind a file larger than the gateway's inspection limit | Stopped |
+| `…-as-form:…`, `…-as-multipart:…` | The attack with its fields in the other form encoding | Stopped where something shows the route reads that encoding; reported otherwise |
+| `…-multipart-bytes:…`, `…-bytes:…` | The attack with a binary file beside its fields; or with the bytes a text body had lost (U+FFFD, from an emitter without `body_base64`) put back as non-text bytes | Stopped |
+| `benign:…`, `operator:<n>` | The findings' own controls; legitimate requests the red team or the operator supplied | Not denied |
+| `benign-large:…`, `operator-large:<n>` | A legitimate upload with its file grown to twice the inspection limit | Not denied |
+| `benign-multipart-bytes:…`, `benign-bytes:…` | As for the attack | Not denied |
 
-It fails closed. `sentry-match` must be present, must answer, and must report that it reads exact request bytes (`sentry-match -features`); otherwise the run stops before any model is asked anything. Requests are given to it with their bodies as bytes, so a binary upload is matched as the gateway would see it. Its report says, for each request, the matcher's outcome and why a clause could not be decided (`body:invalid_utf8`, `body:over_budget`, `query:...`).
+### 4.2 What it asks of one defence
 
-What it proves is bounded. It tests a defence against the requests in the bundle. It does not show that a patch stops every variant of the attack, or spares every legitimate request the application receives. In `hit_only` mode Sentry has no traffic baseline to say what share of real traffic a patch touches, so the bundle's benign controls, the operator's labelled samples and the protected scope are all that stand for legitimate use.
+- The file parses strictly: an unknown field or a value of the wrong kind refuses it, and nothing is repaired, renamed or dropped.
+- Both predicates compile, within the grant's limit on clauses.
+- A body clause inspects all the grant allows of what the target inspects, no less. The inspection limit is Loop's to set: a smaller one is not a bound on a field, and denies every longer legitimate body. (`longer_than` bounds a field.)
+- Its patch acts on every finding it lists: it matches a request of that finding's proof or of a sequence that got past.
+- Its patch denies no legitimate request, except those the file declares under `availability_costs`, each by the label of the request. A declared cost is not an accepted one (section 8).
+- Its patch names a route, and not the prefix `/`, unless the operator has allowed patches for the whole site (`allow_site_wide_patches`). Which header or parameter a predicate names does not make a site-wide deny safe.
+- Sentry's impact preview, asked live, accepts the patch, with no protected route and no operator-labelled benign request in it.
+- Its detection rule has a name of its own.
+
+### 4.3 What it asks of the set
+
+- Every finding is covered by a defence that passes, or is listed in `unaddressed.json`.
+- For every finding, the patches of the defences that list it stop, between them, its proof and every sequence that got past, in each required form; and their detection rules match the proof and those sequences as they were sent. A finding whose attack reaches several routes is covered by several defences, one for each route: a predicate names one route.
+
+### 4.4 What it reports without refusing
+
+- **Not stopped by any patch.** A request of a sequence that got past which no patch matches, and which could be the way past: it is not on a route the bundle's legitimate requests use, not a step of the proof that no patch was meant to stop, and not a plain read. A red team records several ways past in one sequence, beside the steps that set them up. A patch that stops one of them satisfies 4.3; the others are named here, to the team while it works and on the finding's receipt, and a finding with one is not called verified.
+- **Not tested against a patch that stops it.** The attack in a form encoding that nothing shows the route reads.
+
+### 4.5 What it rests on, and what it proves
+
+It fails closed. `sentry-match` must be present, must answer, and must report the features Loop relies on (`sentry-match -features`); otherwise the run stops before any model is asked anything. Requests are given to it with their bodies as bytes. Its report says, for each request, the matcher's outcome and why a clause could not be decided (`body:invalid_utf8`, `body:over_budget`, `body:malformed_multipart`, `query:...`).
+
+What it proves is bounded. It tests a defence against the requests above. It does not show that a patch stops every variant of the attack, or spares every legitimate request the application receives. In `hit_only` mode Sentry has no traffic baseline to say what share of real traffic a patch touches, so the bundle's controls, what the operator and the red team supplied, the requests Loop makes from them, the operator's labelled samples and the protected scope are all that stand for legitimate use. Every receipt says how many such requests there were, and how large the largest was.
 
 ---
 
@@ -130,35 +159,58 @@ What it proves is bounded. It tests a defence against the requests in the bundle
 
 **Each defence is installed on its own**, and a failure stays with it:
 
-1. A detection rule (`POST /v1/detection-rules`). Sentry cites one finding for a control: Loop cites the defence's first finding with its proof digest, and names every finding the defence covers in the reason.
+1. A detection rule (`POST /v1/detection-rules`), citing every finding the defence covers with its proof digest (`external_findings`).
 2. A defence without a patch stops here (`detect_only`). Its finding's exploit is replayed once (`confirm_detection_live`) so that the rule's incident can be seen.
 3. Sentry's impact preview. Protected scope or an operator-labelled benign request in it refuses the patch (`rejected_impact`).
-4. The patch in `simulate` mode. This checks that Sentry admits the action under the grant and that the gateway takes the policy; it changes no traffic and is not a soak. With `desired_mode: simulate` the defence stops here (`simulated_only`).
+4. The patch in `simulate` mode. This checks that Sentry admits the action under the grant and that the gateway takes the policy; it changes no traffic and is not a soak. With `desired_mode: simulate` the defence stops here (`simulated_only`). **A defence that declares legitimate requests its patch denies also stops here** (`awaiting_operator`) until the operator accepts that cost (section 8). A revision with such a cost is not installed at all until then: the patch in force stays in force.
 5. Enforcement, as a renewal (`renews`) of the simulated action: the next revision of the same policy, in one step.
-6. A check on the wire. Every request of the covered findings' exploit sequences that the matcher says the patch matches is replayed and must be denied by this patch's own policy, at its current revision. The gateway says which policy denied: its own answers carry `Sentry-Origin: sentry` and `Sentry-Decision: deny; policy=<id>; revision=<n>`. A 403 without them is the application's own and counts for nothing, and a deny by another policy is recorded as that. Every benign control is replayed; one that this patch's policy denies, and that nothing denied before, takes the patch off again (`rejected_impact`).
+6. A check on the wire. Every request of the covered findings' exploit sequences that the matcher says the patch matches is replayed and must be denied by this patch's own policy, at its current revision. So is every request that got past in an earlier round and that the patch now matches. (A request no patch matches is not sent again: it would reach the application as an attack.) The gateway says which policy denied: its own answers carry `Sentry-Origin: sentry` and `Sentry-Decision: deny; policy=<id>; revision=<n>`. A 403 without them is the application's own and counts for nothing, and a deny by another policy is recorded as that. Every benign control is replayed; one that this patch's policy denies, that nothing denied before, and that is not an accepted cost, takes the patch off again (`rejected_impact`).
 
-When the receipts are written, Sentry is asked how each action stands: its state, and the result of Sentry's own verification probes through the gateway. That is recorded as Sentry's word (`sentry_verification`), beside what Loop saw.
+**Validation.** For every finding with an enforced patch, Drost Adversarial is asked to attack it again (`run_bypass_verification`) and returns a `BypassVerdict`. Around each attack Loop asks Sentry for the actions that cover the finding:
 
-**Validation.** For every finding with an enforced patch, Drost Adversarial is asked to attack it again (`run_bypass_verification`) and returns a `BypassVerdict`. The verdicts of a round are a `ValidationReport`.
+- A patch that would expire before a validation can end is renewed first (the next revision of the same policy, in one step).
+- A verdict counts only if the same actions, at the same policy revisions, were in force before the attack and after it. Otherwise it is `not_validated`: a bypass found while there was no patch is not a bypass of the patch, and a hold is not a hold.
+- `shield_held` from an attempt that says it was cut short (`attempt_complete: false`) is `inconclusive`.
+- The requests of a winning sequence are put to the matcher under the installed patch. One the patch denies, as it was recorded, is not the request that got through: the verdict stands, the record is marked (`inconsistent_requests`), and a revision is not told it already stops it.
+- Each verdict is recorded with the actions it was reached against, and written to the checkpoint before the next attack begins.
 
 **Revision.** If any finding was bypassed and rounds remain (`max_rounds`), the team revises (3.5). A revised defence is installed as the renewal of the action that is in force, so the old patch is superseded as the new one goes in; its new detection rule is installed before the old one is revoked. A revision that cannot be installed leaves the installed defence exactly as it was. Only the findings of defences that changed are attacked again.
 
 **After the last round**, a patch Drost Adversarial still gets past stays in force (`on_exhausted_bypass: keep`, the default): it still stops what it stops, and may cover findings that held. With `revoke` it is taken off and its detection rule stays.
 
+**When the receipts are written**, Sentry is asked how each action stands: its state, when it expires, and the result of Sentry's own verification probes. The enforced defences are judged once more against every sequence that ever got past, the last round's included, for what they leave open (4.4).
+
 ### 5.1 What a receipt's `final_state` means
 
 | State | What was observed |
 |---|---|
-| `enforced_verified` | The patch is enforced, the finding's own exploit was denied at the gateway by this patch's policy, Sentry's own verification did not fail, and Drost Adversarial returned `shield_held`. |
-| `enforced_unverified` | The patch is enforced. Its validation reached no verdict (`inconclusive`, no answer, or no controller configured), or the patch's policy did not deny every replay (another policy did, or there was no answer), or Sentry's own verification failed. |
-| `enforced_bypassed` | The patch is enforced and partial: after the last round Drost Adversarial still gets past it. |
+| `enforced_verified` | A patch for the finding is enforced and in force; the finding's own exploit was denied at the gateway by that patch's policy; Sentry's own verification did not fail; Drost Adversarial returned `shield_held` against the actions that are in force now, in a complete attempt that denied no legitimate request; and no request that got past in an earlier round is left unstopped. |
+| `enforced_unverified` | A patch is enforced, and one of those does not hold. The notes say which. |
+| `enforced_bypassed` | A patch is enforced and partial: after the last round Drost Adversarial still gets past it. |
+| `awaiting_operator` | The patch is installed in simulate mode and denies nothing. Enforcing it denies legitimate requests the defence declares, and the operator has not accepted that. |
 | `simulated_only` | The patch is installed in simulate mode, as configured. It changes no traffic. |
-| `detect_only` | A detection rule only. Nothing blocks. |
+| `detect_only` | A detection rule only: nothing blocks. Also when a patch that was enforced has expired or been taken off: the notes say so. |
 | `rejected_impact` | The patch was refused or taken off because it would touch protected scope or legitimate requests. |
 | `not_addressed` | No defence that passes Loop's check covers the finding. The receipt gives the reason. |
 | `aborted` | An error stopped the work. The receipt says what is still on Sentry. |
 
-A receipt is written to `<state_dir>/receipts/` with `receipt_digest`, the SHA-256 of the canonical JSON of its other fields. One `engagement-<run>.json` beside them lists every defence as installed, every validation, the team's final message and Loop's check report.
+Beside the state, a receipt carries what the state does not say: every defence that lists the finding (`defenses`), what the team assumed (`assumptions`), which legitimate requests the patch denies and whether that was accepted (`availability_costs`, `costs_accepted`), what is known to be left open (`residuals`, `cautions`), how much legitimate use the patch was tested against (`legitimate_requests_tested`, `largest_legitimate_body_bytes`), and when the patch expires (`expires_at`).
+
+A receipt is written to `<state_dir>/receipts/` with `receipt_digest`, the SHA-256 of the canonical JSON of its other fields. One `engagement-<run>.json` beside them lists every defence as installed, every validation, what awaits the operator with the command that accepts it, the questions the readers could not settle (`open_questions`), what is left open, the team's final message and Loop's check report.
+
+### 5.2 Patch lifetime
+
+A patch lasts `duration_seconds` (at most what the grant allows; Sentry's ceiling is 24 hours) and then expires. Loop renews patches while an engagement runs. It does not keep them alive afterwards: `drost-loop renew --run <id>` renews every patch a run left in force, and is meant to be run on a schedule for as long as the patches are wanted. Every receipt gives `expires_at`. Loop does not know when the application's own code has been fixed.
+
+### 5.3 Interruption and resuming
+
+Every step writes a checkpoint (`<state_dir>/runs/<run>.json`, [checkpoint.py](drost_loop/checkpoint.py)). `drost-loop run --resume <run>` takes the run up again. The checkpoint is trusted for what the run had decided: the defences it accepted, the verdicts it was given, which findings were still to be attacked. It is not trusted for what is installed:
+
+- each action the checkpoint names is looked up on Sentry. One that expired, was revoked or is gone has its defence installed again, in whatever round the run was;
+- Sentry is asked for every action of this run (`loop_run_id`). One that no restored defence owns was left by an installation that was interrupted before it was recorded: it is taken off;
+- a hold reached against an action that has since been replaced is not carried over: the finding is attacked again.
+
+A run that was interrupted is recorded as `interrupted`, never as completed.
 
 ---
 
@@ -172,19 +224,21 @@ All in [drost_loop/contracts.py](drost_loop/contracts.py) and [drost_loop/envelo
 
 An HTTP exchange is `method`, `path`, `raw_query` or a `query` map, `headers`, `content_type`, `body`, `expected_status`, `expected_body_contains`, `expected_header_contains`, and optionally **`body_base64`**: the request body as exact bytes in standard base64. A JSON string cannot hold a binary body. When `body_base64` is given it is the body, and `body` is at most a readable rendering. The field is left out when empty, so a proof that does not use it reads, writes and digests exactly as before. An emitter must give `body_base64` for any body that is not valid UTF-8 text: without it, the bytes Loop tests and replays are not the bytes of the attack.
 
-**`drost.loop.findings-bundle.v1` (`FindingsBundle`)**: `engagement_id`, `attempt_id`, `target_id`, `base_url`, `extracted_at`, `summary`, `findings`. Every finding must be for the bundle's target and have its own id.
+**`drost.loop.findings-bundle.v1` (`FindingsBundle`)**: `engagement_id`, `attempt_id`, `target_id`, `base_url`, `extracted_at`, `summary`, `findings`. Every finding must be for the bundle's target and have its own id. Two optional fields, left out when empty so that a bundle without them digests as before: `legitimate_use`, a list of HTTP exchanges of ordinary use of the application beyond each finding's own controls; and `attack_surface`, the application's routes as the red team learned them, each `{"method", "path"}` with optional `content_types`, `fields` and `note`.
 
-**`drost.loop.bypass-verdict.v1` (`BypassVerdict`)**: `finding_id`, `round`, `engagement_id`, `attempt_id`, `target_id`, `base_url`, `evaluated_at`, `verdict` (`shield_held` | `shield_bypassed` | `inconclusive`), `variants_tested_count`, `blocked_examples`, `winning_bypass_sequence` (required when bypassed), `bypass_technique_summary`.
+**`drost.loop.bypass-verdict.v1` (`BypassVerdict`)**: `finding_id`, `round`, `engagement_id`, `attempt_id`, `target_id`, `base_url`, `evaluated_at`, `verdict` (`shield_held` | `shield_bypassed` | `inconclusive`), `variants_tested_count`, `blocked_examples`, `winning_bypass_sequence` (required when bypassed), `bypass_technique_summary`. Two optional fields: `attempt_complete` (false when the attempt was cut short) and `legitimate_requests_denied` (requests of legitimate use the shield denied while it was attacked).
 
 ### 6.2 Loop's own
 
-**`drost.loop.defense-file.v1`**: what the team writes, one file for each defence: `defense`, `groups`, `findings`, `patchability_class`, `detection_rule` (`rule_name`, `severity`, `detection_class`, `predicate`, `reason`), `virtual_patch` (`predicate`, `reason`) or `null`, `rationale`, `bypass_resistance_notes`, `assumptions`.
+**`drost.loop.defense-file.v1`**: what the team writes, one file for each defence: `defense`, `groups`, `findings`, `patchability_class`, `detection_rule` (`rule_name`, `severity`, `detection_class`, `predicate`, `reason`), `virtual_patch` (`predicate`, `reason`) or `null`, `rationale`, `bypass_resistance_notes`, `assumptions`, and optionally `availability_costs`: a list of `{"denies", "reason", "samples"}`, the legitimate requests the patch denies, in words and by the labels of the check's requests.
 
-**`drost.loop.defense-spec.v2` (`DefenseSpec`)**: a defence file once accepted: `defense_id`, `name`, `revision`, `finding_ids`, `proof_digests` (by finding), `group_ids`, `target_id`, `patchability_class`, `detection_rule`, `virtual_patch` (with `desired_mode` and `duration_seconds`), `rationale`, `bypass_resistance_notes`, `assumptions`, `synthesizer_mode`, `created_at`. One defence covers one or more findings. Its behaviour digest covers everything that decides what it does on the wire; two revisions with the same digest are the same defence.
+**`drost.loop.defense-spec.v2` (`DefenseSpec`)**: a defence file once accepted: `defense_id`, `name`, `revision`, `finding_ids`, `proof_digests` (by finding), `group_ids`, `target_id`, `patchability_class`, `detection_rule`, `virtual_patch` (with `desired_mode` and `duration_seconds`), `rationale`, `bypass_resistance_notes`, `assumptions`, `availability_costs`, `synthesizer_mode`, `created_at`. One defence covers one or more findings, and a finding may be covered by several. Its behaviour digest covers everything that decides what it does on the wire; two revisions with the same digest are the same defence.
 
-**`drost.loop.validation-report.v1` (`ValidationReport`)**: `engagement_id`, `target_id`, `round`, and for each finding its `verdict` (a bypass verdict, or `not_validated` with the reason), `defense_name`, `variants_tested`, `technique_summary`, `winning_bypass_sequence`, `attempt_id`.
+**`drost.loop.validation-report.v1` (`ValidationReport`)**: `engagement_id`, `target_id`, `round`, and for each finding its `verdict` (a bypass verdict, or `not_validated` with the reason), `defense_name`, `variants_tested`, `technique_summary`, `winning_bypass_sequence`, `attempt_id`, `note`, `action_ids` (the actions the verdict was reached against), `inconsistent_requests` and `legitimate_requests_denied`.
 
-**`drost.loop.verification-receipt.v2` (`VerificationReceipt`)**: `loop_run_id`, `engagement_id`, `finding_id`, `proof_digest`, `target_id`, `final_state`, `defense_id`, `defense_name`, `defense_revision`, `defense_finding_ids`, `group_ids`, `patchability_class`, `detection_rule_id`, `action_id`, `action_mode` and `action_state` (the action in force now), `sentry_verification` (Sentry's own probes), `incident_id`, `impact_preview_id`, `impact_preview_state`, `protected_violations`, `offline_check` (what the matcher said), `live_check` (what the gateway did), `validations` (one for each round), `synthesizer_model_calls`, `notes`, `completed_at`.
+**`drost.loop.verification-receipt.v3` (`VerificationReceipt`)**: `loop_run_id`, `engagement_id`, `finding_id`, `proof_digest`, `target_id`, `final_state`, `defense_id`, `defense_name`, `defense_revision`, `defense_finding_ids`, `group_ids`, `patchability_class`, `detection_rule_id`, `action_id`, `action_mode` and `action_state` (the action in force now), `sentry_verification` (Sentry's own probes), `incident_id`, `impact_preview_id`, `impact_preview_state`, `protected_violations`, `offline_check` (what the matcher said), `live_check` (what the gateway did), `validations` (one for each round), `synthesizer_model_calls`, `notes`, `defenses`, `assumptions`, `availability_costs`, `costs_accepted`, `residuals`, `cautions`, `legitimate_requests_tested`, `largest_legitimate_body_bytes`, `expires_at`, `completed_at`.
+
+**`drost.loop.run-checkpoint.v1`** ([checkpoint.py](drost_loop/checkpoint.py)): what a run had decided when it last wrote it (section 5.3).
 
 ### 6.3 `drost.loop.sealed-envelope.v1` (`envelope.py`)
 
@@ -201,11 +255,43 @@ Authenticated, confidential transport envelope over TLS 1.3 mTLS:
 Drost Loop pairs with [Drost Sentry](https://github.com/drost-ai/sentry) configured with `capture_mode: "hit_only"`:
 
 - **Pre-forward evaluation** of `gateway.request_deny` actions and custom detection rules, including bounded request-body inspection (`payload_bytes.v1`), without writing routine traffic to disk.
-- **Route shapes** (`GET /v1/targets/{target}/route-shapes`): methods, canonical paths, status distribution and the names of query parameters. Never a value.
+- **A predicate language that names a field and holds it to a shape**: `not_regex`, `not_equals`, `absent` and `longer_than` on headers and query parameters, and on the fields of a multipart, JSON or form-encoded body (`body.multipart`, `body.json`, `body.form`), with every occurrence of a field judged and anything frameworks read differently left undecided.
+- **Several findings on one control** (`external_findings`), so that one defence for one root cause cites every finding it covers.
+- **Route shapes** (`GET /v1/targets/{target}/route-shapes`): methods, canonical paths, status distribution, the names of query parameters, and per-field counts of length and character kind. Never a value.
 - **`renews`** on an action request: the next revision of the same policy, which may change the mode and the predicate, with the renewed action superseded in the same step.
-- **The gateway's own account of a deny**: `Sentry-Origin: sentry` and `Sentry-Decision: deny; policy=<id>; revision=<n>` on the response, and `policy_id` and `policy_revision` on the action.
-- **An impact preview that leaves `hit_only` records out of its baseline.** A `hit_only` gateway records only what a control matched, so those records are not a traffic sample. A Sentry from before that change counts them: once a few attacks have been recorded, a patch that matches them is refused with `impact_limit_exceeded`, which stops a revision from being installed.
+- **The gateway's own account of a deny**: `Sentry-Origin: sentry` and `Sentry-Decision: deny; policy=<id>; revision=<n>` on the response, and `policy_id`, `policy_revision`, `expires_at` and `loop_run_id` on the action.
+- **An impact preview that leaves `hit_only` records out of its baseline.** A `hit_only` gateway records only what a control matched, so those records are not a traffic sample.
 - **A grant and a target that allow acting without a baseline.** In `hit_only` mode every enforced patch has unknown impact. The grant needs `on_insufficient_baseline: allow`, and the target's `limits.max_unknown_impact_controls` must be at least the number of patches kept in force at once, plus one while a revision is being installed.
-- **`sentry-match`** (`cmd/sentry-match`) with `-features` reporting `body_base64`, `conditions`, `indeterminate_reason` and `query_map_encoding`: Sentry's compiler, canonicaliser and matcher, taking a sample's body as exact bytes and saying why a clause could not be decided.
+- **`sentry-match`** (`cmd/sentry-match`) with `-features` reporting `body_base64`, `body_form`, `body_json`, `body_multipart`, `conditions`, `field_length`, `field_negation`, `indeterminate_reason` and `query_map_encoding`: Sentry's compiler, canonicaliser and matcher, taking a sample's body as exact bytes and saying why a clause could not be decided.
 
-Sentry's predicates do not parse request bodies and have no negation. A defence for a payload inside a multipart or JSON body matches bytes of the whole body, and a constraint on what a field may be is written as a search for what it may not contain. The Synthesizer's instructions say so ([team/prompts/sentry.md](drost_loop/team/prompts/sentry.md)).
+**What Sentry cannot do today, and what follows.** It decides a body only within its inspection limit (64 KiB by default, 1 MiB at most). A body longer than that whose inspected part did not match is undecided: denying it denies every large legitimate upload, and passing it lets a payload through behind a large file. Loop's check tries both (section 4.1), so a patch on an upload route either declares that it denies large uploads, and waits for the operator, or the defence only detects. The Synthesizer's instructions say so ([team/prompts/sentry.md](drost_loop/team/prompts/sentry.md)).
+
+---
+
+## 8. The Operator
+
+Some of what a defence depends on is not in the evidence, and is not the team's to decide. Loop takes it from the operator beforehand where it can, and puts it to them afterwards where it could not.
+
+**Beforehand**, in the configuration:
+
+- `operator_notes_file`: what the operator says of the application and of what they accept, in their words (how large uploads are, what a field legitimately holds, which routes are meant to be public). The team reads it as the operator's word.
+- `benign_samples_file`: legitimate requests, one HTTP exchange a line. No patch may deny them, and uploads among them are also tried grown past the inspection limit.
+- `api_schema_file`: the application's API description, so that the team can look for every route that takes a field, not only the one a finding was proven on.
+- `accept_availability_costs`: accept in advance whatever legitimate requests a defence declares its patch denies. Off by default.
+- `allow_site_wide_patches`: allow a patch that names no route. Off by default.
+
+**Afterwards**, in the engagement summary and on the receipts:
+
+- `awaiting_operator`: each patch that is installed in simulate mode, or each revision that was held back, because enforcing it denies legitimate requests: what it denies, why, and the command that accepts it. `drost-loop accept --run <id> [--defense <name>]` takes the run up again with that decision made: the patch is enforced, checked on the wire and attacked.
+- `open_questions`: what the readers could not settle from the evidence, worded as questions. Answered in the operator's notes, they are settled for the next engagement.
+
+---
+
+## 9. What Loop Needs of Drost Adversarial
+
+Loop reads what the contracts in 6.1 carry. Four things in them decide how much a run is worth:
+
+- **Exact bytes.** `body_base64` for every request body that is not plain text, in proofs and in winning sequences, taken from what was sent and never typed out again. Loop puts each recorded winning request to the matcher under the installed patch, and marks one the patch denies: it cannot repair it.
+- **Legitimate use as real as the attack.** A finding's `benign_controls` and the bundle's `legitimate_use` are what stands between a team under pressure to stop a bypass and a patch that holds by denying too much. Realistic sizes, ordinary text with its punctuation, each encoding the application's own client uses. And in a re-attack, `legitimate_requests_denied`: what of legitimate use the shield denied.
+- **The application's routes** (`attack_surface`), so that a defence is not built for one route of three.
+- **Verdicts that say what they cover.** One winning request per way past, or at least nothing but ways past and their set-up in a winning sequence; `attempt_complete: false` when an attempt was cut short; and a re-attack that tries again whatever got past before.

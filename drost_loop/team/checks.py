@@ -8,23 +8,39 @@ This is the check that decides what may be installed. It runs on Loop's side of 
   memory, as exact bytes, never from a file the team could have written;
 - the verdicts are those of Sentry's own compiler and matcher (`matcher.py`).
 
-What it asks of a defence:
+What a defence is tested against is more than the bundle's own requests (`variants.py`). A red
+team sends a small file where a real upload is megabytes, and one encoding of a form where the
+application may read two. So each attack is also tried with its payload behind a file larger
+than the gateway's inspection limit, and with its fields in the other form encoding; and each
+legitimate upload is also tried with a file larger than that limit.
 
-- both predicates compile, within the grant's limits;
-- the detection rule matches at least one request of the exploit sequence of every finding
-  the defence covers, and the virtual patch does too;
-- the virtual patch matches no benign control of any finding in the bundle, so no defence of
-  the set breaks legitimate use that another finding recorded;
-- the virtual patch names a route: a deny for the whole site is never installed, because the
-  requests it is tested against stand only for the routes the findings are on;
-- in a revision, the same holds of every request sequence that got past the defence before;
+What it asks of one defence:
+
+- both predicates compile, within the grant's limits, and a body clause inspects all the grant
+  allows: the inspection limit is not the team's to lower;
+- its patch does something for every finding it lists: it matches a request of that finding's
+  proof, or of a sequence that got past that finding's defences before;
+- its patch matches no legitimate request (the bundle's benign controls, the operator's samples,
+  and the large uploads made from them), except those it declares under `availability_costs`.
+  A declared cost is the operator's to accept: until then the patch is installed in simulate mode;
+- its patch names a route, unless the operator has allowed patches for the whole site;
 - where Sentry can be asked, its own preview accepts the patch, with no protected route and
   no labelled benign sample in it;
 - its detection rule has a name of its own: not another defence's, and not that of a rule that
   was active on the target before the engagement.
 
-And of the set: every finding of the bundle has a stated outcome. It is covered by a defence, or
-it is listed in `unaddressed.json` with the reason. "Detect only" is a defence, and a valid one.
+What it asks of the set:
+
+- every finding has a stated outcome: it is covered by a defence that passes, or it is listed in
+  `unaddressed.json` with the reason. "Detect only" is a defence, and a valid one;
+- for every finding, the patches of the defences that list it stop, between them, the proof and
+  every sequence that got past before, in each form they are tried in. A finding whose attack
+  reaches several routes is covered by several defences, one for each route.
+
+And what it reports without refusing: every request of a sequence that got past which no patch
+stops and which is not on a route the bundle's legitimate requests use. Such a request may be a
+step that carries nothing, or it may be the way past. It is named, for the team and on the
+finding's receipt, and a finding with one is not called verified.
 """
 from __future__ import annotations
 
@@ -34,6 +50,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .. import variants
 from ..contracts import (
     DEFENSE_NAME_RE,
     DefenseSpec,
@@ -45,52 +62,12 @@ from ..contracts import (
 from ..matcher import Matcher, MatchReport, SampleResult
 from ..sentry_client import SentryError
 from ..workbench import FileRefused, Workbench
-from .project import Limits, Places, proof_samples, restored, sequence_samples, with_binary_multipart
+from .project import Limits, Places
+from .trial import Context, brief, context
 
 MAX_DEFENSES = 64  # defence files one output folder may hold
 MAX_FILE = 262_144  # bytes of one defence file
 Preview = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
-
-STANDARD_REQUEST_HEADERS = frozenset({
-    "accept",
-    "accept-charset",
-    "accept-encoding",
-    "accept-language",
-    "authorization",
-    "cache-control",
-    "connection",
-    "content-encoding",
-    "content-length",
-    "content-type",
-    "cookie",
-    "date",
-    "dnt",
-    "expect",
-    "forwarded",
-    "host",
-    "if-match",
-    "if-modified-since",
-    "if-none-match",
-    "if-range",
-    "if-unmodified-since",
-    "origin",
-    "pragma",
-    "proxy-authorization",
-    "range",
-    "referer",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "upgrade-insecure-requests",
-    "user-agent",
-    "via",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-proto",
-    "x-real-ip",
-    "x-requested-with",
-})
 
 
 @dataclass
@@ -103,16 +80,32 @@ class DefenseCheck:
     text: str = ""  # the file as it was read
     problems: list[str] = field(default_factory=list)  # why it cannot be installed as it is
     notes: list[str] = field(default_factory=list)  # worth knowing, and not a reason to refuse it
-    # For each finding it covers: the requests of the exploit sequence that its virtual patch
-    # matches (its detection rule, when it has no patch), by their place in the sequence.
+    # For each finding it covers: the requests of the finding's own exploit sequence that its
+    # virtual patch matches (its detection rule, when it has no patch), by their place in it.
     matched: dict[str, list[int]] = field(default_factory=dict)
     detected: dict[str, list[int]] = field(default_factory=dict)  # the same, for the detection rule
     offline: dict[str, OfflineCheck] = field(default_factory=dict)
     preview: dict[str, Any] | None = None
+    # Every request of the check each predicate matches, by its label, with the matcher's answer.
+    stops: dict[str, SampleResult] = field(default_factory=dict)
+    detects: dict[str, SampleResult] = field(default_factory=dict)
+    costs_matched: list[str] = field(default_factory=list)  # the declared legitimate requests its patch does deny
+    # The matcher's answer for every request each predicate was put to, matched or not: "patch" and "detection".
+    answers: dict[str, dict[str, SampleResult]] = field(default_factory=dict)
+
+    def answered(self, labels: list[str]) -> str:
+        """What the matcher said of these requests, for the predicate that acts: in words, for a report."""
+        mine = self.answers.get("patch" if self.spec is not None and self.spec.virtual_patch is not None else "detection", {})
+        return said([mine[label] for label in labels if label in mine])
 
     @property
     def ok(self) -> bool:
         return self.spec is not None and not self.problems
+
+    @property
+    def stopper(self) -> dict[str, SampleResult]:
+        """What counts as this defence acting on a request: its patch, or its rule when it only detects."""
+        return self.stops if self.spec is not None and self.spec.virtual_patch is not None else self.detects
 
 
 @dataclass
@@ -121,6 +114,11 @@ class OutputCheck:
     defenses: list[DefenseCheck] = field(default_factory=list)
     unaddressed: dict[str, str] = field(default_factory=dict)  # findings the team says it left, and why
     problems: list[str] = field(default_factory=list)  # problems of the set, not of one defence
+    # By finding: requests that got past before and that no patch stops, and attacks in another
+    # form that no patch stops. Not refused; named, and the finding is not called verified.
+    residuals: dict[str, list[str]] = field(default_factory=dict)
+    # By finding: attacks in an encoding nothing shows the route reads, which no patch stops. Named, and no more.
+    cautions: dict[str, list[str]] = field(default_factory=dict)
 
     def accepted(self) -> list[DefenseCheck]:
         return [check for check in self.defenses if check.ok]
@@ -147,6 +145,10 @@ class OutputCheck:
                 lines.append(f"  covers: {', '.join(check.spec.finding_ids)}"
                              + ("" if check.spec.virtual_patch else " | detects only: no virtual patch"))
             lines += [f"  - {problem}" for problem in check.problems]
+            if check.spec is not None and check.spec.availability_costs:
+                lines += [f"  declared cost: denies {cost.denies} ({', '.join(cost.samples) or 'no sample of the check'})"
+                          for cost in check.spec.availability_costs]
+                lines.append("  a defence with a declared cost is installed in simulate mode until the operator accepts the cost")
             lines += [f"  note: {note}" for note in check.notes]
         if not self.defenses:
             lines.append("There is no defence file in the output folder.")
@@ -158,6 +160,14 @@ class OutputCheck:
                                 "list them: " + ", ".join(missing))
         if set_problems:
             lines += ["", "PROBLEMS OF THE SET"] + [f"  - {problem}" for problem in set_problems]
+        if any(self.residuals.values()):
+            lines += ["", "NOT STOPPED BY ANY PATCH",
+                      "These are not refused. Each is named on its finding's receipt, and a finding with one is not called verified. "
+                      "Stop it with a defence for its route, or leave it and say in your final message what it is."]
+            lines += [f"  {finding}: {item}" for finding, items in self.residuals.items() for item in items]
+        if any(self.cautions.values()):
+            lines += ["", "NOT TESTED AGAINST A PATCH THAT STOPS IT"]
+            lines += [f"  {finding}: {item}" for finding, items in self.cautions.items() for item in items]
         covered = sum(1 for finding in self.findings if self.covering(finding))
         lines += ["", f"RESULT: {'the output passes' if self.ok else 'the output does not pass'}. "
                       f"{len(self.accepted())} of {len(self.defenses)} defences pass; {covered} of {len(self.findings)} findings "
@@ -165,49 +175,25 @@ class OutputCheck:
         return "\n".join(lines)
 
 
-def _is_specific_exploit_header_guard(predicate: dict[str, Any]) -> bool:
-    """Whether an unscoped/site-wide predicate safely targets only a specific non-standard exploit
-    header (such as `x-middleware-subrequest` or `x-original-url`) with no query or body clause."""
-    if predicate.get("query") or predicate.get("body"):
-        return False
-    headers = predicate.get("headers")
-    if not isinstance(headers, list) or not headers:
-        return False
-    has_nonstandard_positive = False
-    for cond in headers:
-        if not isinstance(cond, dict):
-            return False
-        name = str(cond.get("name") or "").strip().lower()
-        op = str(cond.get("op") or "").strip()
-        if not name:
-            return False
-        if op in ("present", "equals", "contains", "regex") and name not in STANDARD_REQUEST_HEADERS and not name.startswith("sec-"):
-            has_nonstandard_positive = True
-    return has_nonstandard_positive
-
-
 def unscoped(predicate: dict[str, Any], *, allow_site_wide: bool = False) -> str:
     """Why a virtual patch is not scoped to a route: "" when it is.
 
     A patch is installed for the route its findings are on. A deny with no route clause, or for
-    everything under `/`, would act on the whole site, and the requests it is tested against
-    stand only for the routes the findings are on — except when `allow_site_wide` is set or the
-    predicate blocks only a specific non-standard exploit header across the site."""
+    everything under `/`, acts on the whole site, and the requests it is tested against stand
+    only for the routes the findings are on. Only the operator can say that a patch for the
+    whole site is wanted (`allow_site_wide_patches`): which header or parameter a predicate
+    names does not make it safe."""
     if allow_site_wide:
         return ""
     route = predicate.get("route")
     if not isinstance(route, dict) or not route:
-        if _is_specific_exploit_header_guard(predicate):
-            return ""
         return ("virtual_patch.predicate names no route. A patch is installed for the route its findings are on, never for the "
-                "whole site: give it `route` (only a specific non-standard exploit-header guard may omit `route`). A flaw that "
-                "every route exposes otherwise gets a detection rule, and the operator decides about a site-wide block.")
+                "whole site: give it `route`. A flaw that every route exposes gets a detection rule, and the operator decides "
+                "about a site-wide block (`allow_site_wide_patches`).")
     path = route.get("path")
     if isinstance(path, dict) and path.get("op") == "prefix" and str(path.get("value") or "").strip() in ("", "/"):
-        if _is_specific_exploit_header_guard(predicate):
-            return ""
         return ("virtual_patch.predicate has the prefix `/`, which is the whole site. A patch is installed for the route its "
-                "findings are on: name that route (unless guarding only a specific non-standard exploit header).")
+                "findings are on: name that route. Only the operator can allow a site-wide patch (`allow_site_wide_patches`).")
     return ""
 
 
@@ -235,12 +221,16 @@ async def check_output(
     preview: Preview | None = None,
     taken_rule_names: set[str] | None = None,
     allow_site_wide: bool = False,
+    operator_benign: list[HTTPExchange] | None = None,
+    route_content_types: dict[tuple[str, str], set[str]] | None = None,
 ) -> OutputCheck:
     """Check the output folder as it stands. `bypasses` are, for each finding, the request
-    sequences that got past its defence in earlier rounds: a defence must stop those too."""
+    sequences that got past its defences in earlier rounds: the set must stop those too."""
     findings = [proof.finding_id for proof in bundle.findings]
     out = OutputCheck(findings=findings)
     folder = f"{places.output}/defenses"
+    ctx = context(bundle, matcher, inspect_limit=limits.inspect_limit(), max_conditions=limits.max_predicate_conditions, bypasses=bypasses,
+                  operator_benign=operator_benign, route_content_types=route_content_types, allow_site_wide=allow_site_wide)
 
     listed = await bench.exec(f"ls -1A {folder} 2>/dev/null | head -n {MAX_DEFENSES * 4}", timeout=60)
     entries = [line for line in str(listed.get("output") or "").splitlines() if line.strip()]
@@ -255,17 +245,6 @@ async def check_output(
     if len(names) > MAX_DEFENSES:
         out.problems.append(f"the output folder holds {len(names)} defence files: at most {MAX_DEFENSES} are read")
         names = names[:MAX_DEFENSES]
-
-    benign: list[dict[str, Any]] = []  # the benign controls of every finding
-    for proof in bundle.findings:
-        benign += proof_samples(proof)[1]
-        # A control whose body had lost its bytes is also tried as it was on the wire: not valid
-        # UTF-8. A patch that denies whatever it cannot decide would deny that upload.
-        benign += [control.with_lost_bytes_restored().sample(f"benign-bytes:{proof.finding_id}:{at}")
-                   for at, control in enumerate(proof.benign_controls) if control.body_is_lossy()]
-        benign += [sib.sample(f"benign-multipart-bytes:{proof.finding_id}:{at}")
-                   for at, control in enumerate(proof.benign_controls)
-                   if (sib := control.with_binary_multipart_sibling()) is not None]
 
     for name in sorted(names):
         check = DefenseCheck(name=name, path=f"{folder}/{name}.json")
@@ -288,9 +267,7 @@ async def check_output(
             continue
         if check.spec.name != name:
             check.problems.append(f"`defense` is {check.spec.name!r}: it must be the file's name, {name!r}")
-        await judge(check, bundle, matcher, limits, benign, bypasses or {}, allow_site_wide=allow_site_wide)
-        if check.ok and check.spec.virtual_patch is not None and preview is not None:
-            await previewed(check, preview)
+        await judge(check, ctx)
 
     rules: dict[str, str] = {}
     for check in out.defenses:
@@ -304,6 +281,13 @@ async def check_output(
                                   "this engagement (grounding/active_controls.json): give this rule a name of its own")
         rules.setdefault(rule, check.name)
 
+    cover(out, ctx)
+    for check in out.defenses:
+        if check.ok and check.spec.virtual_patch is not None and preview is not None:
+            await previewed(check, preview)
+    if any(not check.ok for check in out.defenses):
+        cover(out, ctx)  # a defence the preview refused stops nothing
+
     await left_out(out, bench, places)
     for finding, reason in out.unaddressed.items():
         if covering := out.covering(finding):
@@ -312,97 +296,174 @@ async def check_output(
     return out
 
 
-async def judge(check: DefenseCheck, bundle: FindingsBundle, matcher: Matcher, limits: Limits, benign: list[dict[str, Any]],
-                bypasses: dict[str, list[tuple[HTTPExchange, ...]]], *, allow_site_wide: bool = False) -> None:
-    """Put a defence's predicates to Sentry's matcher, over the requests of the findings it covers."""
+async def judge(check: DefenseCheck, ctx: Context) -> None:
+    """Put one defence's predicates to Sentry's matcher, over every form of the sequences of the
+    findings it lists and over every legitimate request. What the set stops between its
+    defences is decided afterwards (`cover`)."""
     spec = check.spec
-    # The request sequences each predicate must stop: for every covered finding its exploit
-    # sequence, and every sequence that got past this finding's defence before.
-    sequences: list[tuple[str, str, list[dict[str, Any]]]] = []  # (finding, what it is, its requests)
-    lost = "with the bytes its text body had lost put back as non-text bytes"
-    for finding in spec.finding_ids:
-        proof = bundle.finding(finding)
-        sequences.append((finding, "exploit sequence", proof_samples(proof)[0]))
-        # A body that came as text with U+FFFD in it was binary on the wire. The predicate must
-        # stop the request as it was there, not only its rendering as text.
-        if (whole := restored(proof.exploit_sequence)) is not None:
-            sequences.append((finding, f"exploit sequence {lost}", sequence_samples("exploit-bytes", finding, whole)))
-            check.notes.append(f"{finding}'s proof carries a request body as text that had lost bytes (U+FFFD). The attack's exact bytes "
-                               "were never seen: the predicates were tested against that text, and against the same body with the "
-                               "lost bytes put back as non-text bytes.")
-        if (mp_bin := with_binary_multipart(proof.exploit_sequence)) is not None:
-            sequences.append((finding, "exploit sequence with a binary multipart file part",
-                              sequence_samples("exploit-multipart-bytes", finding, mp_bin)))
-        for at, sequence in enumerate(bypasses.get(finding, []), 1):
-            sequences.append((finding, f"bypass sequence {at}", sequence_samples(f"bypass{at}", finding, sequence)))
-            if (whole := restored(sequence)) is not None:
-                sequences.append((finding, f"bypass sequence {at} {lost}", sequence_samples(f"bypass{at}-bytes", finding, whole)))
-            if (mp_bin := with_binary_multipart(sequence)) is not None:
-                sequences.append((finding, f"bypass sequence {at} with a binary multipart file part",
-                                  sequence_samples(f"bypass{at}-multipart-bytes", finding, mp_bin)))
-    attack = [sample for _finding, _what, samples in sequences for sample in samples]
+    mine = [sequence for finding in spec.finding_ids for sequence in ctx.sequences[finding]]
+    attack = [sample for sequence in mine for sample in sequence.samples()]
+    benign = ctx.benign_samples()
 
-    async def put(which: str, predicate: dict[str, Any], samples: list[dict[str, Any]]) -> MatchReport | None:
-        report = await matcher.evaluate(predicate, samples, target=bundle.target_id)
+    async def put(which: str, predicate: dict[str, Any]) -> dict[str, SampleResult] | None:
+        report: MatchReport = await ctx.matcher.evaluate(predicate, attack + benign, target=ctx.bundle.target_id)
+        check.answers["patch" if which.startswith("virtual_patch") else "detection"] = {result.label: result for result in report.results}
         if not report.valid:
             check.problems.append(f"{which} is refused by Sentry's compiler: {report.error}")
             return None
-        if limits.max_predicate_conditions is not None and report.conditions > limits.max_predicate_conditions:
-            check.problems.append(f"{which} has {report.conditions} clauses; the grant allows {limits.max_predicate_conditions}. "
-                                  "Methods, the route, the source and a body pattern count one each; every header condition, "
-                                  "query condition, body literal, body multipart condition and body json condition counts one.")
+        if ctx.max_conditions is not None and report.conditions > ctx.max_conditions:
+            check.problems.append(f"{which} has {report.conditions} clauses; the grant allows {ctx.max_conditions}. "
+                                  "Methods, the route, the source and a body pattern count one each; every header condition, query "
+                                  "condition, body literal and body multipart, json or form condition counts one.")
         body = predicate.get("body")
-        if isinstance(body, dict) and limits.max_body_inspect_bytes is not None:
-            wanted = body.get("max_inspect_bytes")
-            if limits.max_body_inspect_bytes == 0:
+        if isinstance(body, dict):
+            allowed, wanted = ctx.inspect_limit, body.get("max_inspect_bytes")
+            if allowed == 0:
                 check.problems.append(f"{which} has a body clause, and the grant allows none (it sets no max_body_inspect_bytes)")
-            elif isinstance(wanted, int) and wanted > limits.max_body_inspect_bytes:
-                check.problems.append(f"{which} inspects {wanted} body bytes; the grant allows {limits.max_body_inspect_bytes}")
-        return report
+            elif allowed is not None and wanted != allowed:
+                check.problems.append(f"{which} sets max_inspect_bytes to {wanted}. A body clause inspects all that is allowed here, "
+                                      f"{allowed} bytes: write that. The inspection limit is not a way to bound a body or a field: a "
+                                      "smaller one denies every longer legitimate body. `longer_than` bounds a field.")
+        return {result.label: result for result in report.results if result.matched}
 
-    def stopped(which: str, report: MatchReport, into: dict[str, list[int]]) -> None:
-        """Whether the predicate matches at least one request of every sequence."""
-        results = report.by_label()
-        for finding, what, samples in sequences:
-            judged = [results[sample["label"]] for sample in samples]
-            hits = [at for at, result in enumerate(judged) if result.matched]
-            if what == "exploit sequence":
-                into[finding] = hits
-            if not hits:
-                check.problems.append(f"{which} matches no request of {finding}'s {what}: {said(judged)}")
-            elif undecided := [result for result in judged if result.matched and result.outcome == "indeterminate"]:
-                check.notes.append(f"{which} matches {finding}'s {what} only because a clause could not be decided and the "
-                                   f"predicate fails closed: {said(undecided)}")
-
-    detection = await put("detection_rule.predicate", spec.detection_rule.predicate, attack + benign)
-    if detection is not None:
-        stopped("detection_rule.predicate", detection, check.detected)
-        results = detection.by_label()
-        if noisy := [results[sample["label"]] for sample in benign if results[sample["label"]].matched]:
-            check.notes.append(f"detection_rule.predicate also matches {len(noisy)} benign control(s), so it raises incidents on "
-                               f"legitimate requests: {said(noisy[:4])}")
+    detects = await put("detection_rule.predicate", spec.detection_rule.predicate)
+    if detects is not None:
+        check.detects = detects
+        if noisy := [detects[label] for label, _exchange in ctx.benign if label in detects]:
+            check.notes.append(f"detection_rule.predicate also matches {len(noisy)} legitimate request(s), so it raises incidents on "
+                               f"legitimate use: {said(noisy[:4])}")
 
     matched_benign = 0
     if spec.virtual_patch is not None:
-        if whole_site := unscoped(spec.virtual_patch.predicate, allow_site_wide=allow_site_wide):
+        if whole_site := unscoped(spec.virtual_patch.predicate, allow_site_wide=ctx.allow_site_wide):
             check.problems.append(whole_site)
-        patch = await put("virtual_patch.predicate", spec.virtual_patch.predicate, attack + benign)
-        if patch is not None:
-            stopped("virtual_patch.predicate", patch, check.matched)
-            results = patch.by_label()
-            blocked = [results[sample["label"]] for sample in benign if results[sample["label"]].matched]
-            matched_benign = len(blocked)
-            if blocked:
-                check.problems.append(f"virtual_patch.predicate would deny {len(blocked)} benign control(s), which are legitimate "
-                                      f"requests: {said(blocked[:8])}")
-    else:
-        check.matched = dict(check.detected)
+        stops = await put("virtual_patch.predicate", spec.virtual_patch.predicate)
+        if stops is not None:
+            check.stops = stops
+            labels = {label for label, _exchange in ctx.benign}
+            declared = spec.cost_samples()
+            denied = [stops[label] for label, _exchange in ctx.benign if label in stops]
+            matched_benign = len(denied)
+            if undeclared := [result for result in denied if result.label not in declared]:
+                check.problems.append(
+                    f"virtual_patch.predicate would deny {len(undeclared)} legitimate request(s): {said(undeclared[:8])}. Change the "
+                    "patch so that it does not. If the hole cannot be closed without denying them, say so in the file under "
+                    "`availability_costs`, naming these labels in `samples`: the patch is then installed in simulate mode, where it "
+                    "denies nothing, and enforced only when the operator accepts that cost.")
+            if unknown := sorted(declared - labels):
+                check.problems.append(f"availability_costs names samples that are not legitimate requests of this check: {unknown[:8]}. "
+                                      "A cost with no sample of the check has an empty `samples`.")
+            check.costs_matched = sorted(label for label in declared if label in stops)
+            if idle := sorted(label for label in declared & labels if label not in stops):
+                check.notes.append(f"availability_costs names {idle[:8]}, which the patch does not deny.")
+    elif spec.availability_costs:
+        check.problems.append("availability_costs are what a virtual patch denies: this defence has none")
 
+    acts = check.stopper
     for finding in spec.finding_ids:
-        total = len(bundle.finding(finding).exploit_sequence)
+        sequences = ctx.sequences[finding]
+        proof = sequences[0]
+        if ctx.bundle.finding(finding).lossy_bodies():
+            check.notes.append(f"{finding}'s proof carries a request body as text that had lost bytes (U+FFFD). The attack's exact bytes "
+                               "were never seen: the predicates were tested against that text, and against the same body with the "
+                               "lost bytes put back as non-text bytes.")
+        check.detected[finding] = [at for at in range(len(proof.exchanges)) if proof.label(at) in check.detects]
+        check.matched[finding] = [at for at in range(len(proof.exchanges)) if proof.label(at) in check.stopper]
+        if not check.problems and not any(sequence.label(at) in acts for sequence in sequences for at in sequence.scored):
+            which = "virtual_patch.predicate" if spec.virtual_patch is not None else "detection_rule.predicate"
+            check.problems.append(f"{which} matches no request of {finding}'s exploit sequence, nor of any sequence that got past its "
+                                  f"defences: this defence does nothing for {finding} ({check.answered([proof.label(at) for at in proof.scored])}). "
+                                  "List in `findings` only what it acts on.")
+        for sequence in sequences:
+            hits = [acts[sequence.label(at)] for at in sequence.scored if sequence.label(at) in acts]
+            if hits and all(result.outcome == "indeterminate" for result in hits):
+                check.notes.append(f"it matches {finding}'s {sequence.what} only because a clause could not be decided and the "
+                                   f"predicate fails closed: {said(hits[:4])}")
         check.offline[finding] = OfflineCheck(
-            exploit_exchanges=total, exploit_exchanges_matched=len(check.matched.get(finding, [])),
-            benign_controls=len(benign) if spec.virtual_patch is not None else 0, benign_controls_matched=matched_benign)
+            exploit_exchanges=len(proof.exchanges), exploit_exchanges_matched=len(check.matched[finding]),
+            benign_controls=len(ctx.benign) if spec.virtual_patch is not None else 0, benign_controls_matched=matched_benign)
+
+
+def cover(out: OutputCheck, ctx: Context) -> None:
+    """What the defences stop between them. For every finding, the patches of the passing
+    defences that list it must stop every required form of every sequence, and their rules must
+    detect it. A defence that lists a finding the set does not hold is refused with the rest:
+    until none is left to refuse, since refusing one takes away what it stopped."""
+    refused: dict[str, set[str]] = {}
+    while True:
+        changed = False
+        for finding in out.findings:
+            covering = [check for check in out.defenses if check.ok and finding in check.spec.finding_ids]
+            if not covering:
+                continue
+            patches = [check for check in covering if check.spec.virtual_patch is not None]
+            for sequence in ctx.sequences[finding]:
+                if not sequence.required:
+                    continue
+                labels = [sequence.label(at) for at in sequence.scored]
+                lacking = []
+                if patches and not any(label in check.stops for check in patches for label in labels):
+                    lacking.append(("no virtual patch", patches))
+                # A rule is held to the sequences as they were sent. What a patch must also stop in
+                # another form, a rule that fails open on what it cannot decide would only see by
+                # raising an incident on every large upload.
+                if not sequence.derived and not any(label in check.detects for check in covering for label in labels):
+                    lacking.append(("no detection rule", covering))
+                for what, at_fault in lacking:
+                    which = ", ".join(brief(sequence.exchanges[at]) for at in sequence.scored[:4])
+                    heard = at_fault[0].answered(labels[:4]) if what == "no virtual patch" else said(
+                        [at_fault[0].answers.get("detection", {})[label] for label in labels[:4] if label in at_fault[0].answers.get("detection", {})])
+                    problem = (f"{what} of the defences that list {finding} matches any request of its {sequence.what} ({which}): "
+                               f"{heard}. Between them they must stop every sequence, in every form it is tried in.")
+                    for check in at_fault:
+                        if problem not in refused.setdefault(check.name, set()):
+                            refused[check.name].add(problem)
+                            check.problems.append(problem)
+                            changed = True
+        if not changed:
+            break
+
+    out.residuals, out.cautions = left_open([check for check in out.defenses if check.ok], ctx)
+
+
+def left_open(defenses: list[DefenseCheck], ctx: Context) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """What these defences, judged against `ctx`, leave open, by finding.
+
+    First: every request of a sequence that got past which none of their patches stops, and
+    which could be the way past: it is not on a route a legitimate request of the bundle uses,
+    not a step of the proof that no patch was meant to stop, and not a plain read with no query
+    and no body. It may still carry nothing: it is named, not refused. Second: forms of an attack in an encoding nothing shows the route reads, which no
+    patch stops."""
+    residuals: dict[str, list[str]] = {}
+    cautions: dict[str, list[str]] = {}
+    for finding, sequences in ctx.sequences.items():
+        covering = [check for check in defenses if check.spec is not None and finding in check.spec.finding_ids]
+        patches = [check for check in covering if check.spec.virtual_patch is not None]
+        if not patches:
+            continue
+        proof = sequences[0]
+        steps = ctx.benign_routes | {variants.route_key(exchange) for at, exchange in enumerate(proof.exchanges)
+                                     if not any(proof.label(at) in check.stops for check in patches)}
+        for sequence in sequences:
+            if sequence.derived:
+                if not sequence.required and not any(sequence.label(at) in check.stops for check in patches for at in sequence.scored):
+                    cautions.setdefault(finding, []).append(
+                        f"its {sequence.what} is not stopped. Nothing shows that the route reads that encoding; if it does, this "
+                        "is a way past the patch, and the same field in a `form` or `multipart` group of the body clause closes it.")
+                continue
+            if sequence.round == 0:
+                continue
+            for at, exchange in enumerate(sequence.exchanges):
+                label = sequence.label(at)
+                if any(label in check.stops for check in patches) or variants.route_key(exchange) in steps:
+                    continue
+                if exchange.method in ("GET", "HEAD") and not exchange.wire_query() and not exchange.body_bytes():
+                    continue  # a plain read: where the red team looked for the effect, not how it caused it
+                seen = ", and a detection rule matches it" if any(label in check.detects for check in covering) else ""
+                item = f"{brief(exchange)}, request {at} of bypass sequence {sequence.round}, is stopped by no patch{seen}."
+                if item not in residuals.setdefault(finding, []):
+                    residuals[finding].append(item)
+    return {finding: items for finding, items in residuals.items() if items}, cautions
 
 
 async def previewed(check: DefenseCheck, preview: Preview) -> None:

@@ -1,39 +1,63 @@
 ## What Sentry can see and match
 
-Sentry judges a request before the application sees it, with a predicate: a JSON object with any of the clauses below. Every clause that is present must match (AND). Alternatives go inside one regular expression, or in a body clause's list of literals; positive shape allowlists use `not_regex` or `not_equals` so that any request whose field value falls outside the legitimate shape matches (and is denied).
+Sentry judges a request before the application sees it, with a predicate: a JSON object with any of the clauses below. Every clause that is present must match (AND). There is no OR between clauses. Alternatives go inside one regular expression, or inside the body clause, whose parts are alternatives.
 
 ```json
 {
   "methods": ["POST"],
-  "route": {"path": {"op": "exact", "value": "/api/photos/confirm"}},
+  "route": {"path": {"op": "exact", "value": "/api/orders/import"}},
   "headers": [{"name": "content-type", "op": "contains", "value": "json", "ascii_case_insensitive": true}],
   "query": [{"name": "sort", "op": "not_regex", "value": "[A-Za-z0-9_.-]{1,32}"}],
   "body": {
     "representation": "payload_bytes.v1",
-    "max_inspect_bytes": 16384,
-    "json": [{"path": "storage_key", "op": "not_regex", "value": "uploads/[A-Za-z0-9._-]{1,64}"}],
+    "max_inspect_bytes": 65536,
+    "json": [{"path": "document_key", "op": "not_regex", "value": "docs/[A-Za-z0-9._-]{1,64}"}],
     "on_indeterminate": "deny"
   }
 }
 ```
 
 - `methods`: up to 8 method names in capitals. It matches if the request's method is one of them.
-- `route.path`: `op` is `exact` or `prefix`. `value` is a canonical path that begins with `/`; a prefix ends with `/`. Sentry canonicalises the request's path once before it compares: percent-escapes are decoded, empty segments collapsed, `.` and `..` segments resolved. The comparison is exact to the byte and to the case.
-- `headers` and `query`: up to 8 conditions each. A header's `name` is in lowercase; a query parameter's name is compared as written. `op` is `present` (no `value`), `absent` (no `value`), `equals`, `not_equals`, `contains`, `regex` or `not_regex`. `value` is printable ASCII, at most 256 bytes. `ascii_case_insensitive` goes with `contains`, `regex` and `not_regex` only (never `equals` or `not_equals`).
-  - Positive operators (`present`, `equals`, `contains`, `regex`) match if any occurrence of that header or parameter matches. `absent` matches when the header or parameter is omitted.
-  - Negated allowlist operators (`not_equals`, `not_regex`) evaluate with **all-occurrences allowlist semantics** whenever the field is present: if a parameter or header is sent multiple times (`?id=good&id=payload`), the condition matches (denies) if **any** occurrence fails to conform. When the field is omitted altogether, `not_equals` and `not_regex` do not match (combine with `absent` only in a separate detection rule if absence itself is suspicious).
-  - `not_regex` is **always anchored to the entire field value** (`\A(?:<pattern>)\z`): the whole value must match `<pattern>`. `regex` is searched anywhere in the value unless you anchor it with `^` and `$`.
-  - A query value is compared after one form-decoding: `%27` is `'`, `+` is a space. A value that is encoded twice is compared still encoded once.
+- `route.path`: `op` is `exact` or `prefix`. `value` is a canonical path that begins with `/`; a prefix ends with `/`. Sentry canonicalises the request's path once before it compares: percent-escapes are decoded, empty segments collapsed, `.` and `..` segments resolved. The comparison is exact to the byte and to the case. A predicate names one route: a flaw that several routes expose needs a predicate for each.
+- `headers` and `query`: up to 8 conditions each, `{"name": ..., "op": ..., "value": ...}`. A header's `name` is in lowercase; a query parameter's name is compared as written. A query value is compared after one form-decoding: `%27` is `'`, `+` is a space. A value that is encoded twice is compared still encoded once.
 - `source`: `{"cidrs": [...]}`, the client's network. Rarely the way to defend a vulnerability.
-- `body`: inspects the request body up to `max_inspect_bytes` (`representation` is always `"payload_bytes.v1"`). It supports **structured field matching** (`multipart` and `json`) as well as raw-byte matching (`literals` and `pattern`):
-  - `multipart`: up to 8 conditions on named parts of a `multipart/form-data` upload. Each condition is `{"name": "<part_name>", "field": "value", "op": "...", "value": "...", "ascii_case_insensitive": ...}`, where `field` is `"value"` (default when omitted), `"filename"` or `"content_type"`, and `op` is `present`, `absent`, `equals`, `not_equals`, `contains`, `regex` or `not_regex`. All listed `multipart` conditions must match (AND). **Crucially, binary bytes in another multipart part (such as an uploaded PNG or JPEG file) do NOT affect text parts**: `caption` or `folder` is parsed and matched determinately even when a sibling `photo` part carries raw binary bytes, and non-UTF-8 bytes stuffed into an allowlisted `not_regex` part determinately match (deny).
-  - `json`: up to 8 conditions on dot-separated field paths inside an `application/json` body (escape literal dots in key names as `\.`). Each condition is `{"path": "user.storage_key", "op": "...", "value": "...", "ascii_case_insensitive": ...}` with the same operators. All listed `json` conditions must match (AND). Traversing an array of objects checks every element; under `not_regex` or `not_equals`, non-scalar values (`null`, nested objects such as `{"$ne": ""}`, arrays) at the path determinately match (deny). Duplicate JSON object keys anywhere in the payload make the body indeterminate (`duplicate_json_key`), which `on_indeterminate: "deny"` blocks.
-  - `literals`: up to 8 raw byte substrings (`{"text": "..."}` in printable ASCII or `{"base64": "..."}`, 4 to 256 bytes, optional `ascii_case_insensitive`). Any literal found in the inspected bytes matches.
-  - `pattern`: one RE2 expression of at most 256 bytes evaluated over the whole raw body as UTF-8. Do NOT use raw `body.pattern` on `multipart/form-data` uploads that carry binary file parts (use `body.multipart` instead!), because raw binary file bytes make raw `body.pattern` indeterminate (`invalid_utf8`).
-  - What cannot be decided (a body longer than `max_inspect_bytes` whose inspected prefix did not yet match, malformed multipart framing, malformed JSON, duplicate JSON keys, or a `Content-Encoding`) is indeterminate, never a silent no-match. `on_indeterminate` says what happens then: `"deny"` (the default, fail-closed) treats the request as matched; `"pass"` lets indeterminate bodies through. Prefer `"on_indeterminate": "deny"` on `body.json` and on `body.multipart` routes whose legitimate uploads fit within `max_inspect_bytes`; if legitimate file uploads on a `body.multipart` route may exceed `max_inspect_bytes`, note whether text fields precede the file or whether `"on_indeterminate": "pass"` is required for large uploads.
-- A deny fails closed on ambiguous paths and queries: a `;`, an invalid or double percent-escape, or an encoded `/` is indeterminate, and a deny whose other clauses match treats it as matched.
-- RE2 has no lookaround and no backreferences. The compiler refuses a counted repetition above 100 (`{0,200}`) and a pattern too costly for `max_inspect_bytes`. Prefer `*`, `+`, or bounded counts `<= 100` (`{1,64}`). When a predicate is refused, `sentry-match` says why.
+- `body`: one clause, which looks at the request body up to `max_inspect_bytes`. It matches if **any** of these does: a literal occurs; the pattern matches; every `multipart` condition matches; every `json` condition matches; every `form` condition matches. The three groups of conditions are alternatives so that one clause can hold the same field to the same rule in each encoding a route reads.
+  - `multipart`: up to 8 conditions on named parts of a `multipart/form-data` body: `{"name": "<part>", "field": "value", "op": ..., "value": ...}`. `field` is `value` (the default), `filename` or `content_type`. A part is judged by its own bytes: a binary file in another part does not make a text part undecidable.
+  - `json`: up to 8 conditions on fields of a JSON body: `{"path": "customer.note", "op": ..., "value": ...}`. A path is dot-separated (a literal dot in a key is `\.`), at most 8 segments. A path through a list reaches every element. Values are compared decoded (`'` is `'`); a number or boolean is compared as it is written, so `5`, `5.0` and `5e0` are three different values: hold such a field to a shape, do not list values.
+  - `form`: up to 8 conditions on fields of an `application/x-www-form-urlencoded` body: `{"name": "<field>", "op": ..., "value": ...}`, decoded as a query string is. A body sent with no `Content-Type` is read as a form, because some frameworks read it so.
+  - `literals`: up to 8 byte strings, `{"text": "..."}` in printable ASCII or `{"base64": "..."}`, 4 to 256 bytes, with `ascii_case_insensitive` if wanted. A literal is compared with the raw bytes of the whole body, wherever they are: it does not know one field from another, and the same text can travel escaped in JSON, percent-encoded in a form, or split across parts.
+  - `pattern`: one RE2 expression of at most 256 bytes over the whole body read as UTF-8. It cannot decide a body that is not valid UTF-8, which is every upload that carries a binary file: name the field with `multipart` instead.
+  - `max_inspect_bytes` is not yours to choose. Write the value in `{project}/grounding/limits.json` (`max_body_inspect_bytes`, or `matcher_max_inspect_bytes` where the grant gives none). Loop refuses any other value: a smaller window is not a bound on a field, and denies every longer legitimate body.
+
+### Operators
+
+In `headers`, `query`, `multipart`, `json` and `form` conditions, `op` is one of:
+
+- `present`, `absent`: no `value`. Whether the field occurs at all.
+- `equals`, `contains`, `regex`: match if **any** occurrence of the field does. `regex` is RE2 and is searched for anywhere in the value; anchor it with `^` and `$` yourself when you mean the whole value.
+- `not_equals`, `not_regex`: an allowlist. They match if **any** occurrence of the field fails to conform, so a field sent twice (`?id=7&id=payload`, two parts with one name) cannot hide a second value. `not_regex` is always anchored to the whole value: the value must be exactly what the pattern describes. In JSON, a value that is not a string, number or boolean (a list, an object, `null`) does not conform. A field that is absent does not match: say `absent` in another condition if a field must be there.
+- `longer_than`: `value` is a number of bytes; it matches if any occurrence is longer, measured after decoding. Use it for a length limit: it costs nothing, where a counted repetition in a pattern is capped at 100 and costs instructions.
+
+`value` is printable ASCII, at most 256 bytes. `ascii_case_insensitive` goes with `contains`, `regex` and `not_regex`.
+
+RE2 has no lookaround and no backreferences. The compiler refuses a counted repetition above 100 (`{0,200}`) and a pattern too costly for the bytes it runs over: in a body clause that inspects 65536 bytes, a pattern may compile to about 250 instructions. Prefer `*` and `+`, keep patterns short, and bound length with `longer_than`. When a predicate is refused, `sentry-match` says why.
+
+### What cannot be decided
+
+What Sentry cannot decide is indeterminate, never a silent no-match, and `on_indeterminate` says what happens then: `deny` (the default) treats the request as matched, `pass` lets it through. A deny also fails closed on an ambiguous path or query: a `;`, an invalid or double percent-escape, or an encoded `/`.
+
+A body is indeterminate when:
+
+- it has a `Content-Encoding` (`encoding_unsupported`), or the pattern meets bytes that are not UTF-8 (`invalid_utf8`);
+- it is not what its group expects in a way frameworks read differently: a part with two `Content-Disposition` headers, a charset other than UTF-8, a transfer encoding, an encoded part name (`malformed_multipart`); invalid JSON, a byte-order mark, a key given twice, more than 32 levels (`malformed_json`, `duplicate_json_key`, `json_too_deep`); a path that reaches more than 64 values (`json_too_wide`); a form with a `;`, an invalid escape or more than 256 fields (`malformed_form`);
+- **it is longer than `max_inspect_bytes` and nothing in the inspected part matched** (`over_budget`). The field you are holding to a rule may come again after the part that was inspected, so even a conforming field at the start does not decide it.
+
+That last case has no good answer today, and you must not pretend it has. With `deny`, every legitimate body longer than the limit is denied: on an upload route, that is every real photo or document. With `pass`, an attacker puts a large part ahead of the payload and the patch never sees it. Loop's check tries both: a legitimate upload grown past the limit (`benign-large:…`) and the attack with its fields behind a large file (`exploit-padded:…`). A patch on such a route therefore denies the large upload and says so (see `availability_costs` in what is delivered), or the defence only detects.
+
+### The rest
+
 - The target's operator may protect routes or methods. A deny that names a protected route is refused.
-- The grant bounds the clauses in one predicate (`{project}/grounding/limits.json`, `max_predicate_conditions`). `methods`, `route`, `source` and `body.pattern` count one each; every entry in `headers`, `query`, `body.literals`, `body.multipart` and `body.json` counts one. A body clause is allowed only if the grant sets `max_body_inspect_bytes`, and may inspect at most that many bytes.
+- The grant bounds the clauses in one predicate (`{project}/grounding/limits.json`, `max_predicate_conditions`). `methods`, `route`, `source` and `body.pattern` count one each; every entry in `headers`, `query`, `body.literals`, `body.multipart`, `body.json` and `body.form` counts one. A body clause is allowed only if the grant sets `max_body_inspect_bytes`.
+- A patch lasts as long as the grant allows and then expires. Loop renews it while the engagement runs.
 
 A detection rule and a virtual patch are both predicates. A detection rule raises an incident and blocks nothing. A virtual patch denies the request with a 403 before the application sees it.

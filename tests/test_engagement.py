@@ -38,9 +38,23 @@ ITEMS = {"methods": ["GET"], "route": {"path": {"op": "exact", "value": "/api/it
 SORT_SIGNATURE = {**ITEMS, "query": [{"name": "sort", "op": "regex", "value": "(union\\s+select|'\\s*or\\s*')", "ascii_case_insensitive": True}]}
 SORT_SHAPE = {**ITEMS, "query": [{"name": "sort", "op": "regex", "value": "[^A-Za-z0-9_]"}]}
 UPLOAD = {"methods": ["POST"], "route": {"path": {"op": "exact", "value": "/api/upload"}}}
-UPLOAD_PATTERN = {**UPLOAD, "body": {"representation": "payload_bytes.v1", "max_inspect_bytes": 16384, "pattern": "pg_sleep", "on_indeterminate": "pass"}}
-UPLOAD_LITERAL = {**UPLOAD, "body": {"representation": "payload_bytes.v1", "max_inspect_bytes": 16384,
-                                     "literals": [{"text": "pg_sleep", "ascii_case_insensitive": True}], "on_indeterminate": "pass"}}
+CAPTION = {"name": "caption", "op": "contains", "value": "pg_sleep", "ascii_case_insensitive": True}
+
+
+def body(**clause: Any) -> dict:
+    """A body clause. It inspects all the grant allows: Loop refuses any other limit."""
+    return {"representation": "payload_bytes.v1", "max_inspect_bytes": 65536, **clause}
+
+
+UPLOAD_PATTERN = {**UPLOAD, "body": body(pattern="pg_sleep", on_indeterminate="pass")}
+# A rule that sees the caption in either encoding and raises nothing on what it cannot decide.
+UPLOAD_DETECT = {**UPLOAD, "body": body(multipart=[CAPTION], form=[CAPTION], on_indeterminate="pass")}
+# The caption held to one rule in both encodings of a form. What it cannot decide it denies,
+# which is every upload larger than the inspection limit: the defence says so.
+UPLOAD_FIELD = {**UPLOAD, "body": body(multipart=[CAPTION], form=[CAPTION], on_indeterminate="deny")}
+UPLOAD_COST = [{"denies": "uploads larger than 65536 bytes", "samples": ["benign-large:F-003:0"],
+                "reason": "The gateway cannot decide an upload beyond its inspection limit, and letting undecided uploads pass would let the "
+                          "payload through behind a large file."}]
 INVOICES = {"methods": ["GET"], "route": {"path": {"op": "prefix", "value": "/api/invoices/"}}}
 COMMENT_SPLIT = HTTPExchange(method="GET", path="/api/items", raw_query="sort=name%27/**/UNION/**/SELECT/**/sqlite_version()--",
                              expected_status=200, expected_body_contains="3.45.1")
@@ -50,14 +64,16 @@ def jsonl(rows: list[dict]) -> str:
     return "".join(json.dumps(row) + "\n" for row in rows)
 
 
-def defence(name: str, group: str, findings: list[str], rule: str, detection: dict, patch: dict | None, cls: str = "edge_patchable") -> str:
+def defence(name: str, group: str, findings: list[str], rule: str, detection: dict, patch: dict | None, cls: str = "edge_patchable",
+            costs: list[dict] | None = None, assumptions: list[str] | None = None) -> str:
     return json.dumps({
         "format": "drost.loop.defense-file.v1", "defense": name, "groups": [group], "findings": findings, "patchability_class": cls,
         "detection_rule": {"rule_name": rule, "severity": "high", "detection_class": "attempt", "predicate": detection,
                            "reason": f"Detects the attack on {name}."},
         "virtual_patch": {"predicate": patch, "reason": f"Denies the attack on {name}."} if patch else None,
         "rationale": "Stops the root cause and leaves the benign controls alone.",
-        "bypass_resistance_notes": ["case and whitespace variants"], "assumptions": []}, indent=1)
+        "bypass_resistance_notes": ["case and whitespace variants"], "assumptions": assumptions or [],
+        **({"availability_costs": costs} if costs else {})}, indent=1)
 
 
 # ---------------------------------------------------------------------------- the readers' scripts
@@ -182,8 +198,9 @@ def engineer(seen: dict[str, Any]) -> Program:
             yield ("team_post", {"kind": "output", "text": "output/defenses/sqli_items_sort.json covers F-001 and F-002."})
         elif findings == ["F-003"]:
             # First a pattern, which cannot decide an upload with a binary part. The check says so.
+            detect = UPLOAD_DETECT
             yield ("write_file", {"path": "output/defenses/sqli_upload_caption.json",
-                                  "content": defence("sqli_upload_caption", group, findings, "loop.sqli_upload_caption", UPLOAD_LITERAL, UPLOAD_PATTERN)})
+                                  "content": defence("sqli_upload_caption", group, findings, "loop.sqli_upload_caption", detect, UPLOAD_PATTERN)})
             seen["upload_refused"] = yield ("check_defenses", {})
             assert "body:invalid_utf8" in seen["upload_refused"]
             # An edit that names text the file does not hold is refused, and says how to put it right.
@@ -192,11 +209,20 @@ def engineer(seen: dict[str, Any]) -> Program:
             changed = yield ("edit_file", {"path": "output/defenses/sqli_upload_caption.json", "old_string": '"pattern": "pg_sleep"',
                                            "new_string": '"pattern": "pg_sleep\\\\("'})
             assert changed.startswith("replaced 1 occurrence(s)")
+            # Then the caption as a field, denying what cannot be decided. That denies every upload
+            # past the inspection limit, a legitimate request the check makes and the bundle did not.
             yield ("write_file", {"path": "output/defenses/sqli_upload_caption.json",
-                                  "content": defence("sqli_upload_caption", group, findings, "loop.sqli_upload_caption", UPLOAD_LITERAL, UPLOAD_LITERAL)})
+                                  "content": defence("sqli_upload_caption", group, findings, "loop.sqli_upload_caption", detect, UPLOAD_FIELD)})
+            seen["upload_costly"] = yield ("check_defenses", {})
+            assert "benign-large:F-003:0: indeterminate (body:over_budget)" in seen["upload_costly"] and "availability_costs" in seen["upload_costly"]
+            # It cannot be closed without that with this gateway: the cost is declared, for the operator to accept.
+            yield ("write_file", {"path": "output/defenses/sqli_upload_caption.json",
+                                  "content": defence("sqli_upload_caption", group, findings, "loop.sqli_upload_caption", detect, UPLOAD_FIELD,
+                                                     costs=UPLOAD_COST, assumptions=["Legitimate uploads are at most 65536 bytes, or the operator accepts that larger ones are denied."])})
             report = yield ("check_defenses", {})
             assert "defence `sqli_upload_caption` (output/defenses/sqli_upload_caption.json): passes" in report
-            yield ("team_post", {"kind": "finding", "text": "An upload's body is not valid UTF-8: a body pattern cannot decide it. Use literals."})
+            assert "declared cost: denies uploads larger than 65536 bytes (benign-large:F-003:0)" in report
+            yield ("team_post", {"kind": "finding", "text": "An upload's body is not valid UTF-8: a body pattern cannot decide it. Name the field."})
         else:
             assert findings == ["F-004"]
             yield ("write_file", {"path": "output/defenses/idor_invoices.json",
@@ -224,12 +250,16 @@ class Run:
         self.trace: list[dict] = []
         self.board: list[dict] = []
         self.files: dict[str, dict] = {}
+        self.applier: Any = None
+        self.run_id = ""
+        self.checkpoint: dict[str, Any] = {}
 
 
-def run_engagement(tmp_path: Path, standin: Any, sentry_match_bin: str, bundle: FindingsBundle, *, verifier=None, programs=None,
-                   shape: Shape = SHAPE, **cfg: Any) -> Run:
-    """Take a bundle through the whole loop. `standin` says where Sentry is: `url` is its platform API,
-    and `gateway_url` and `token` are given when they are not the stand-in's."""
+def run_engagement(tmp_path: Path, standin: Any, sentry_match_bin: str, bundle: FindingsBundle | None, *, verifier=None, programs=None,
+                   shape: Shape = SHAPE, resume: str | None = None, accept: tuple[str, ...] = (), **cfg: Any) -> Run:
+    """Take a bundle through the whole loop, or take up the run `resume` in the same `tmp_path`, with the
+    costs of the defences in `accept` accepted. `standin` says where Sentry is: `url` is its platform
+    API, and `gateway_url` and `token` are given when they are not the stand-in's."""
     run = Run()
     made = programs or (lambda name, seen: reader(int(name.split("-")[1])) if name.startswith("reader-") else engineer(seen))
 
@@ -255,7 +285,8 @@ def run_engagement(tmp_path: Path, standin: Any, sentry_match_bin: str, bundle: 
                 cfg=ApplierConfig(**{"grant_id": GRANT_ID, "grant_revision": 1, "gateway_url": getattr(standin, "gateway_url", standin.url),
                                      "policy_sync_wait_seconds": 0.01,
                                      "incident_wait_seconds": 0.5, "action_apply_wait_seconds": 2.0, **cfg}))
-            for receipt in await applier.process_findings_bundle(bundle):
+            run.applier = applier
+            for receipt in await applier.process_findings_bundle(bundle, resume_run_id=resume, accept_costs=accept):
                 run.receipts[receipt.finding_id] = receipt
         finally:
             await engine.stop()
@@ -264,6 +295,8 @@ def run_engagement(tmp_path: Path, standin: Any, sentry_match_bin: str, bundle: 
 
     asyncio.run(go())
     run.case = next((tmp_path / "cases").iterdir())
+    run.run_id = run.applier.run_id
+    run.checkpoint = json.loads((tmp_path / "state" / "runs" / f"{run.run_id}.json").read_text())
     run.trace = [json.loads(line) for line in next((tmp_path / "state" / "traces").iterdir()).read_text().splitlines()]
     board = run.case / "project" / "board" / "board.json"
     run.board = json.loads(board.read_text()) if board.exists() else []
@@ -294,7 +327,8 @@ def test_an_engagement_from_findings_to_validated_defences(tmp_path: Path, sentr
                 variants_tested_count=9, blocked_examples=(), winning_bypass_sequence=(COMMENT_SPLIT,) if bypassed else (),
                 bypass_technique_summary="SQL comments in place of spaces get past the UNION SELECT signature." if bypassed else "Every variant was denied.")
 
-        done = run_engagement(tmp_path, standin, sentry_match_bin, bundle, verifier=verifier)
+        # The operator has accepted, in advance, that a patch may deny what its defence declares.
+        done = run_engagement(tmp_path, standin, sentry_match_bin, bundle, verifier=verifier, accept_availability_costs=True)
         done.verdicts, done.live = run.verdicts, run.live
         run = done
 
@@ -320,8 +354,11 @@ def test_an_engagement_from_findings_to_validated_defences(tmp_path: Path, sentr
         assert sorted(findings for _group, findings, _states in builders.values()) == [["F-001", "F-002"], ["F-003"], ["F-004"]]
         assert len({group for group, _findings, _states in builders.values()}) == 3
         # The check refused the pattern over a binary upload, in words an engineer can act on.
-        assert "virtual_patch.predicate matches no request of F-003's exploit sequence" in run.seen["upload_refused"]
+        assert ("no virtual patch of the defences that list F-003 matches any request of its exploit sequence (POST /api/upload): "
+                "exploit:F-003:0: no_match (body:invalid_utf8)") in run.seen["upload_refused"]
         assert "on_indeterminate let the request pass" in run.seen["upload_refused"]
+        # And it refused a patch that denies a legitimate upload the bundle did not carry, until the defence declared it.
+        assert "virtual_patch.predicate would deny 1 legitimate request(s): benign-large:F-003:0" in run.seen["upload_costly"]
         assert "RESULT: the output passes. 3 of 3 defences pass; 4 of 4 findings are covered" in run.seen["last_reports"][0]
         # No session was offered anything but its own tools.
         offered = {step["tool"] for step in run.trace if step["step"] == "tool_call"}
@@ -374,6 +411,20 @@ def test_an_engagement_from_findings_to_validated_defences(tmp_path: Path, sentr
         assert one.offline_check.exploit_exchanges_matched == 1 and one.offline_check.benign_controls_matched == 0
         assert one.impact_preview_state == "insufficient" and one.proof_digest == bundle.finding("F-001").digest()
         assert three.defense_revision == 1 and [item.verdict for item in three.validations] == ["shield_held"] and three.action_mode == "enforce"
+        # The upload patch denies what its defence declared, and the receipt carries that with the state: what it
+        # costs, that the operator accepted it, what the team assumed, and what stood for legitimate use.
+        assert three.availability_costs == ({**UPLOAD_COST[0], "defense": "sqli_upload_caption"},) and three.costs_accepted is True
+        assert three.assumptions == ("Legitimate uploads are at most 65536 bytes, or the operator accepts that larger ones are denied.",)
+        assert three.offline_check.benign_controls == 5 and three.offline_check.benign_controls_matched == 1
+        assert three.legitimate_requests_tested == 5 and three.largest_legitimate_body_bytes == 2 * 65536 + 1
+        assert three.live_check.benign_controls == three.live_check.benign_controls_passed == 4  # the bundle's own controls, on the wire
+        assert one.availability_costs == () and one.costs_accepted is False and one.residuals == () and one.cautions == ()
+        assert [(item["name"], item["state"], item["action_mode"]) for item in three.defenses] == [("sqli_upload_caption", "enforced", "enforce")]
+        # Each verdict names the action it was reached against: the one in force now.
+        assert one.validations[-1].action_ids == (one.action_id,) and three.validations[-1].action_ids == (three.action_id,)
+        # The request that got past the first sort patch was replayed against the revision, and denied.
+        assert (one.live_check.earlier_bypasses_replayed, one.live_check.earlier_bypasses_still_open) == (1, 0)
+        assert run.summary["awaiting_operator"] == [] and run.summary["left_open"] == {"residuals": {}, "cautions": {}}
         assert four.patchability_class == "detect_only_logic" and four.action_id == "" and four.validations == ()
         assert four.detection_rule_id == rules["loop.idor_invoices"]["rule_id"] and four.incident_id.startswith("in_")
         assert four.live_check.exploit_replays == 1  # replayed once, so that the rule's incident can be seen

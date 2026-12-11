@@ -43,6 +43,7 @@ from ..trace import AgentTrace, EngagementTrace
 from ..workbench import FileRefused, Workbench
 from . import board as boards
 from .checks import OutputCheck, Preview, check_output
+from .trial import Context
 from .project import Project
 from .tools import Agent, Seat, ToolFailed, check_tools, container_tools, team_tools
 from .whiteboard import Whiteboard
@@ -200,7 +201,9 @@ class Shape:
     concurrent: int = 3  # how many work at once
     engineer_calls: int = 48  # model calls one engineer gets
     engineer_warn: int = 40  # the call at which it is told to wrap up
-    revise_engineers: int = 2  # engineers of a revision pass, the last of them testing the revised set
+    # Engineers of a revision pass at the least, the last of them testing the revised set. There
+    # are more when more than one defence was bypassed: each has its own builder.
+    revise_engineers: int = 2
     repairs: int = 2  # times a reader is sent back to its file, and the last engineer to the output folder
     repair_calls: int = 16  # model calls the last engineer gets each time it is sent back, beyond its budget
     max_setbacks: int = 4  # turns in a row that may fail or stop without an answer before we give up
@@ -272,7 +275,6 @@ class Team:
         self.board_path = board_path
         self.board: list[dict] = []  # the readers' board, once built
         self.whiteboard: Whiteboard | None = None  # the team board, once the readers' board is built
-        self.bypasses: dict[str, list[tuple[HTTPExchange, ...]]] = {}  # request sequences that got past each finding's defence
         self.gate = asyncio.Semaphore(self.shape.in_flight)
         self.readers: dict[int, tuple] = {}  # each reader's session, tracer, tool names and agent, kept open between the rounds
         self.agents: dict[str, Agent] = {}  # everyone who has worked, for the count of model calls
@@ -477,7 +479,19 @@ class Team:
             self.bench, self.bundle, self.matcher, self.project.grounding.limits, places=self.places, revision=round_,
             desired_mode=self.desired_mode, duration_seconds=self.duration_seconds, synthesizer_mode=self.synthesizer_mode,
             bypasses=self.bypasses, preview=self.preview if preview else None, taken_rule_names=self.project.taken_rule_names(),
-            allow_site_wide=self.allow_site_wide_patches)
+            allow_site_wide=self.allow_site_wide_patches, operator_benign=self.project.operator_benign,
+            route_content_types=self.project.route_content_types())
+
+    @property
+    def bypasses(self) -> dict[str, list[tuple[HTTPExchange, ...]]]:
+        """The sequences that got past each finding's defences: the project's register of them."""
+        return self.project.bypasses
+
+    def context(self) -> Context:
+        """What a defence of this engagement is judged against, as things stand now."""
+        tried = self.project.trial()
+        tried.matcher, tried.allow_site_wide = self.matcher, self.allow_site_wide_patches
+        return tried
 
     # ------------------------------------------------------------------ the engineers
 
@@ -503,7 +517,9 @@ class Team:
         revising = validation is not None
         self.note("phase.started", phase=ENGINEERING, round_=round_, revising=revising)
         among = self.groups_of(validation.bypassed()) if revising else None
-        cap = max(1, shape.revise_engineers - 1) if revising else shape.max_engineers
+        # A revision has a builder for every defence that was bypassed, so that the last engineer
+        # tests work that is not its own.
+        cap = min(shape.max_engineers, max(1, shape.revise_engineers - 1, len(among or []))) if revising else shape.max_engineers
         first = self.engineers + 1
 
         def position(k: int, last: bool = False) -> str:

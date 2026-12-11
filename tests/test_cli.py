@@ -16,6 +16,7 @@ from drost_loop.synthesizer import SynthesizerEngine
 from drost_loop.workbench import serve as serve_workbench
 
 from .helpers import GRANT_ID, StandIn, shop_bundle
+from .test_engagement import UPLOAD_COST, UPLOAD_DETECT, UPLOAD_FIELD, defence
 from .test_engagement_outcomes import SIGNATURE, only, small_team
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +97,77 @@ def test_run_takes_a_bundle_from_a_file_to_printed_receipts(tmp_path: Path, sent
     assert standin.actions[0]["request"]["grant_id"] == GRANT_ID and seen["matcher"].max_inspect_bytes == 65536
     written = sorted(path.name for path in (tmp_path / "state" / "receipts").iterdir())
     assert len(written) == 2 and written[0].startswith("F-001-lr_") and written[1].startswith("engagement-lr_")
+
+
+def scripted(monkeypatch: pytest.MonkeyPatch, made) -> dict:
+    """Put a scripted model in the place of the provider, in the engine the command builds."""
+    programs: dict = {}
+    seen: dict = {}
+
+    class Scripted(SynthesizerEngine):
+        def __init__(self, settings, sentry, matcher) -> None:
+            super().__init__(settings, sentry, matcher, provider_override=lambda name: {"send": programs.setdefault(name, made(name, {})).send})
+            seen.update(settings=settings, matcher=matcher, programs=programs)
+
+    monkeypatch.setattr(cli, "SynthesizerEngine", Scripted)
+    return seen
+
+
+def test_what_the_operator_supplies_reaches_the_team_and_the_check(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
+    scripted(monkeypatch, small_team(("F-001",), {"defenses/sqli_items_sort.json": SIGNATURE}))
+    (tmp_path / "notes.md").write_text("Items are sorted by a column name. Uploads are photos of up to 8 MB.\n")
+    (tmp_path / "benign.jsonl").write_text(json.dumps({"method": "GET", "path": "/api/items", "raw_query": "sort=created_at"}) + "\n\n")
+    (tmp_path / "openapi.json").write_text(json.dumps({"openapi": "3.1.0", "paths": {"/api/items": {"get": {}}, "/api/products": {"get": {}}}}))
+    with StandIn(sentry_match_bin) as standin, workbench(tmp_path / "cases") as socket_path:
+        bundle = tmp_path / "findings-bundle.json"
+        bundle.write_text(json.dumps(only(shop_bundle(standin.url), "F-001").to_dict()))
+        config = configuration(tmp_path, standin, sentry_match_bin, socket_path, operator_notes_file=str(tmp_path / "notes.md"),
+                               benign_samples_file=str(tmp_path / "benign.jsonl"), api_schema_file=str(tmp_path / "openapi.json"))
+        assert cli.main(["run", "--config", str(config), "--findings-json", str(bundle)]) == 0
+        printed = json.loads(capsys.readouterr().out)
+        # A file that is not what it should be stops the run before anything is asked of a model.
+        (tmp_path / "benign.jsonl").write_text('{"method": "get", "route": "/api/items"}\n')
+        with pytest.raises(RuntimeError, match="benign_samples_file line 1 is not a usable request"):
+            cli.main(["run", "--config", str(config), "--findings-json", str(bundle)])
+    project = next((tmp_path / "cases").iterdir()) / "project"
+    assert "Uploads are photos of up to 8 MB" in (project / "operator" / "notes.md").read_text()
+    assert json.loads((project / "grounding" / "api_schema.json").read_text())["paths"].keys() == {"/api/items", "/api/products"}
+    supplied = [json.loads(line) for line in (project / "legitimate" / "requests.jsonl").read_text().splitlines()]
+    assert [(sample["label"], sample["raw_query"], sample["expect_match"]) for sample in supplied] == [("operator:0", "sort=created_at", False)]
+    assert "`project/operator/notes.md`, where present" in (project / "task.md").read_text()
+    # The operator's request stood for legitimate use beside the bundle's own control.
+    assert printed["receipts"][0]["legitimate_requests_tested"] == 2 and printed["loop_run_id"].startswith("lr_")
+
+
+def test_accept_enforces_a_patch_that_waited_and_renew_extends_it(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
+    costly = defence("sqli_upload_caption", "G-001", ["F-003"], "loop.sqli_upload_caption", UPLOAD_DETECT, UPLOAD_FIELD, costs=UPLOAD_COST)
+    scripted(monkeypatch, small_team(("F-003",), {"defenses/sqli_upload_caption.json": costly}))
+    with StandIn(sentry_match_bin) as standin, workbench(tmp_path / "cases") as socket_path:
+        bundle = tmp_path / "findings-bundle.json"
+        bundle.write_text(json.dumps(only(shop_bundle(standin.url), "F-003").to_dict()))
+        config = configuration(tmp_path, standin, sentry_match_bin, socket_path)
+        assert cli.main(["run", "--config", str(config), "--findings-json", str(bundle)]) == 0
+        first = json.loads(capsys.readouterr().out)
+        run_id = first["loop_run_id"]
+        # The run says what is the operator's to decide, by the command that decides it.
+        assert first["states"] == {"F-003": "awaiting_operator"} and not standin.enforced()
+        assert first["awaiting_operator"] == [f"drost-loop accept --config {config} --run {run_id} --defense sqli_upload_caption"]
+
+        with pytest.raises(RuntimeError, match="has no defence named"):
+            cli.main(["accept", "--config", str(config), "--run", run_id, "--defense", "no_such_defence"])
+        assert cli.main(["accept", "--config", str(config), "--run", run_id]) == 0  # every defence that waits
+        accepted = json.loads(capsys.readouterr().out)
+        # Enforced. No validation controller is configured here, so nothing attacked it: it is not called verified.
+        assert accepted["states"] == {"F-003": "enforced_unverified"} and accepted["awaiting_operator"] == []
+        assert accepted["receipts"][0]["costs_accepted"] is True and len(standin.enforced()) == 1
+        before = standin.enforced()[0]["action_id"]
+
+        assert cli.main(["renew", "--config", str(config), "--run", run_id]) == 0
+        renewed = json.loads(capsys.readouterr().out)["renewed"]
+        assert [(item["defense"], item["renewed"]) for item in renewed] == [("sqli_upload_caption", True)]
+        assert standin.enforced()[0]["renews"] == before and renewed[0]["action_id"] == standin.enforced()[0]["action_id"]
 
 
 def test_run_stops_before_any_model_when_it_cannot_decide(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch) -> None:
