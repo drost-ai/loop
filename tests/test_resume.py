@@ -222,6 +222,37 @@ def test_a_patch_is_renewed_before_an_attack_it_would_not_outlast(tmp_path: Path
     assert run.checkpoint["installed"]["sqli_items_sort"]["same_patch"] == [enforced["action_id"]]
 
 
+def test_a_patch_renewed_while_it_is_attacked_is_the_same_patch(tmp_path: Path, sentry_match_bin: str, clock: dict) -> None:
+    """An attack can take longer than a patch has left. The patch is renewed under it, the next
+    revision of the same policy with no moment between, and the verdict is a verdict on it."""
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE})
+    attacked: list[tuple[str, str, str]] = []
+    with StandIn(sentry_match_bin) as standin:
+        standin.lifetime, standin.ahead = 300, clock
+
+        async def verifier(proof, round_, _spec):
+            began = standin.enforced()[0]["action_id"]
+            if proof.finding_id == "F-001":
+                clock["seconds"] = 280  # most of the patch's time goes by while this attack runs
+                for _ in range(200):
+                    await asyncio.sleep(0.01)
+                    if standin.enforced()[0]["action_id"] != began:
+                        break
+            attacked.append((proof.finding_id, began, standin.enforced()[0]["action_id"]))
+            return verdict(proof, round_, "shield_held", standin.url)
+
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=verifier, keep_alive_seconds=0.02)
+        simulated, enforced, renewed = standin.actions
+    # The first attack began on one action and ended on its renewal; the second ran on the renewal.
+    assert attacked == [("F-001", enforced["action_id"], renewed["action_id"]), ("F-002", renewed["action_id"], renewed["action_id"])]
+    assert renewed["renews"] == enforced["action_id"] and renewed["policy_id"] == enforced["policy_id"] and enforced["state"] == "superseded"
+    one, two = run.receipts["F-001"], run.receipts["F-002"]
+    assert (one.final_state, two.final_state) == ("enforced_verified", "enforced_verified")
+    assert one.validations[-1].action_ids == (enforced["action_id"],) and one.action_id == renewed["action_id"]
+    assert "while the run was still at work" in one.notes
+
+
 def test_a_patch_is_kept_in_force_while_the_team_revises(tmp_path: Path, sentry_match_bin: str, clock: dict) -> None:
     """A revision takes the team longer than a patch lasts. The patch that is in force, bypassed
     as it is, still stops what it stops: it is renewed while they work, and the revision then

@@ -383,9 +383,77 @@ def test_a_hold_that_is_not_a_clean_hold_is_not_a_verification(tmp_path: Path, s
     if case == "cut short":
         assert receipt.validations[0].verdict == "inconclusive" and "The attempt was cut short before it was complete" in receipt.notes
     else:
+        # The request is the finding's own legitimate control, which no patch of this run denies. So nothing explains
+        # the report, and it stays with the finding that was being attacked.
         assert receipt.validations[0].verdict == "shield_held" and receipt.validations[0].legitimate_requests_denied == 1
-        assert "the shield denied legitimate requests while it was attacked" in receipt.notes and "GET /api/items" in receipt.notes
+        assert [(item.request, item.denied_by, item.unusable) for item in receipt.validations[0].legitimate_denials] == [("GET /api/items", (), "")]
+        assert "reported requests of legitimate use as denied while it attacked: GET /api/items" in receipt.notes
+        assert "no patch of this run denies them" in receipt.notes
         assert run.summary["legitimate_use_tested"]["requests"] == 2  # what was denied is from now on a request no patch may deny
+
+
+def test_two_patches_of_one_finding_that_match_the_same_request_are_one_defence_on_the_wire(tmp_path: Path, sentry_match_bin: str) -> None:
+    """Two fields, either of which gives the attack away, are two predicates: a predicate has no OR
+    between its clauses. Both match the finding's exploit, and the gateway answers with the
+    first policy that matches. The request is stopped by the finding's defence all the same."""
+    both = ["F-001", "F-002"]
+    shaped = defence("sqli_items_sort", "G-001", both, "loop.sqli_items_sort", SORT_SHAPE, SORT_SHAPE)
+    quote = defence("sqli_items_sort_quote", "G-001", both, "loop.sqli_items_sort_quote", SORT_SHAPE,
+                    {**SORT_SHAPE, "query": [{"name": "sort", "op": "contains", "value": "'"}]})
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
+                             programs=small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": shaped, "defenses/sqli_items_sort_quote.json": quote}),
+                             verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
+        assert len(standin.enforced()) == 2
+    for finding in both:
+        receipt = run.receipts[finding]
+        live = receipt.live_check
+        # Each patch was replayed for. The first is denied by its own policy; the second is answered by the first's.
+        assert (live.exploit_replays, live.exploit_replays_blocked, live.exploit_replays_blocked_by_sibling, live.exploit_replays_blocked_elsewhere) == (2, 1, 1, 0)
+        assert receipt.final_state == "enforced_verified", receipt.notes
+        assert (f"Request 0 of {finding}'s exploit is denied by `sqli_items_sort`, another defence of this finding, whose policy the gateway "
+                "reaches first") in receipt.notes
+        assert "`sqli_items_sort_quote`'s own policy was not itself seen to deny it" in receipt.notes
+
+
+def test_a_denial_of_legitimate_use_belongs_to_the_patch_that_denies_it(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The red team reports what it saw denied while it attacked one finding. Every patch of the
+    run is in force then. The denial is about the patch that denies the request, whichever finding
+    was under attack, and a request that was typed out and not recorded is about nothing."""
+    upload = defence("sqli_upload_description", "G-002", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD)
+    shaped = defence("sqli_items_sort", "G-001", ["F-001", "F-002"], "loop.sqli_items_sort", SORT_SHAPE, SORT_SHAPE)
+    # A request to the upload route in an encoding its patch has no group for, and one whose body is a description of a body.
+    as_json = HTTPExchange(method="POST", path="/api/upload", content_type="application/json", body='{"description": "A day at the lake."}')
+    prose = HTTPExchange(method="POST", path="/api/upload", content_type="multipart/form-data; boundary=x",
+                         body="multipart/form-data with fields description and photo. Exact wire bytes were not retained.")
+
+    def team(name: str, seen: dict) -> Program:
+        return small_team(("F-001", "F-002", "F-003"), {"defenses/sqli_items_sort.json": shaped, "defenses/sqli_upload_description.json": upload})(name, seen)
+
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002", "F-003")
+
+        def verifier(proof, round_, _spec):
+            held = verdict(proof, round_, "shield_held", standin.url)
+            return dataclasses.replace(held, legitimate_requests_denied=(as_json, prose)) if proof.finding_id == "F-001" else held
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=verifier)
+    one, two, three = (run.receipts[finding] for finding in ("F-001", "F-002", "F-003"))
+    # The sort findings' patch is on another route and denies neither request: they are verified, and the report is on record.
+    assert (one.final_state, two.final_state) == ("enforced_verified", "enforced_verified")
+    assert [(item.request, item.denied_by, item.unusable) for item in one.validations[0].legitimate_denials] == [
+        ("POST /api/upload", ("sqli_upload_description@1",), ""), ("POST /api/upload", (), "a multipart body that is not made of its parts")]
+    assert "the red team reported 2 request(s) of legitimate use as denied" in one.notes
+    assert "Denied by a patch of this run: POST /api/upload by `sqli_upload_description`" in one.notes
+    assert "1 could not have been on the wire as recorded and count for nothing: POST /api/upload (a multipart body that is not made of its parts)" in one.notes
+    # The upload finding's patch is the one that denies the request. It held, and it is not verified.
+    assert three.final_state == "enforced_unverified" and [item.verdict for item in three.validations] == ["shield_held"]
+    assert ("a patch of this finding denies what the red team reports as legitimate use: POST /api/upload, denied by `sqli_upload_description` "
+            "(reported while F-001 was attacked in round 1)") in three.notes
+    assert "Whether those requests are legitimate is the operator's to say" in three.notes
+    # Only what was on the wire stands for legitimate use from now on: the description of a body does not.
+    assert run.summary["legitimate_use_tested"]["requests"] == 5
 
 
 ANY_SORT = {"methods": ["GET"], "route": {"path": {"op": "prefix", "value": "/api/"}}, "query": SORT_SHAPE["query"]}

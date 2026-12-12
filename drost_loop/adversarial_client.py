@@ -32,6 +32,12 @@ PAYLOAD_JOB_STATUS_RESPONSE = "drost.loop.job-status-response.v1"
 EXTRACTION_WAIT_HEADROOM_SECONDS = 3400.0
 
 
+def verdict_wait_seconds(max_duration_seconds: int) -> float:
+    """The longest Loop waits for a verdict on one finding: the attack's own time, and the time
+    the controller may take to extract the verdict from it."""
+    return (max_duration_seconds + EXTRACTION_WAIT_HEADROOM_SECONDS) if max_duration_seconds > 0 else 7200.0
+
+
 class AdversarialLoopError(Exception):
     pass
 

@@ -195,3 +195,22 @@ def test_a_missing_or_older_matcher_is_refused(tmp_path) -> None:
     partial.chmod(0o755)
     with pytest.raises(MatcherUnavailable, match="body_base64"):
         SentryMatcher(str(partial)).check_available()
+
+
+def test_a_request_that_was_typed_out_and_not_recorded_is_told_from_one_that_was_on_the_wire() -> None:
+    def sent(content_type: str, body: str = "", **more) -> str:
+        return HTTPExchange(method="POST", path="/api/upload", content_type=content_type, body=body, **more).wire_fault()
+
+    # What a recorder writes.
+    assert sent("multipart/form-data; boundary=XB", '--XB\r\nContent-Disposition: form-data; name="note"\r\n\r\nhi\r\n--XB--\r\n') == ""
+    assert sent("application/json", '{"file_name": "a.jpg"}') == "" and sent("application/problem+json", "[]") == ""
+    assert sent("application/x-www-form-urlencoded", "note=hello+there&x=1") == ""
+    assert sent("text/plain", "anything at all") == "" and sent("application/json") == ""
+    # Exact bytes are taken as they are, whatever the readable rendering beside them says.
+    assert sent("multipart/form-data; boundary=XB", "a rendering", body_base64="LS1YQi0tDQo=") == ""
+    # What somebody writes in place of a body.
+    assert sent("multipart/form-data", "multipart/form-data with fields file and note") == "a multipart body whose content type names no boundary"
+    assert sent("multipart/form-data; boundary=XB", "multipart/form-data with fields file and note. Exact wire bytes were not retained.") == \
+        "a multipart body that is not made of its parts"
+    assert sent("application/json", "a JSON object with a 65 KiB bio field") == "a JSON body that does not parse"
+    assert sent("application/x-www-form-urlencoded", "the form fields note and x") == "a form body with unencoded white space"

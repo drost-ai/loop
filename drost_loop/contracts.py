@@ -143,6 +143,31 @@ class HTTPExchange:
             return base64.b64decode(self.body_base64, validate=True)
         return self.body.encode("utf-8")
 
+    def wire_fault(self) -> str:
+        """Why this cannot be a request as it was on the wire: "" when nothing says it is not.
+
+        A request that somebody typed out instead of recording has a body that is not what its
+        content type says: a description of a multipart body where the parts should be, JSON
+        that does not parse. Exact bytes (`body_base64`) are taken as they are."""
+        if self.body_base64 or not self.body:
+            return ""
+        kind, _, rest = (self.content_type or next((v for k, v in self.headers.items() if k.lower() == "content-type"), "")).partition(";")
+        kind = kind.strip().lower()
+        if kind.startswith("multipart/"):
+            boundary = next((part.split("=", 1)[1].strip().strip('"') for part in rest.split(";") if part.strip().lower().startswith("boundary=")), "")
+            if not boundary:
+                return "a multipart body whose content type names no boundary"
+            if not self.body.lstrip("\r\n").startswith("--" + boundary) or ("--" + boundary + "--") not in self.body:
+                return "a multipart body that is not made of its parts"
+        elif kind == "application/json" or kind.endswith("+json"):
+            try:
+                json.loads(self.body)
+            except ValueError:
+                return "a JSON body that does not parse"
+        elif kind == "application/x-www-form-urlencoded" and re.search(r"\s", self.body.strip()):
+            return "a form body with unencoded white space"
+        return ""
+
     def body_is_lossy(self) -> bool:
         """Whether the body came as text that had already lost bytes. U+FFFD is the mark a decoder
         leaves where bytes were not text; a body that holds it, with no exact bytes beside it, is
@@ -841,6 +866,27 @@ class DefenseSpec:
 
 
 @dataclass(frozen=True)
+class LegitimateDenial:
+    """One request that the red team reported as legitimate use the shield denied, and what
+    Loop made of it. The red team says a request was denied while it attacked one finding; which
+    patch denied it is another question, and Loop asks the matcher."""
+
+    request: str  # the method and path
+    # The defences of this run whose enforced patch denies the request as it was recorded, each as `name@revision`.
+    denied_by: tuple[str, ...] = field(default_factory=tuple)
+    # Why the request is not evidence, when it is not: it cannot have been on the wire as recorded.
+    unusable: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"request": self.request, "denied_by": list(self.denied_by), "unusable": self.unusable}
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "LegitimateDenial":
+        return cls(request=str(raw.get("request") or ""), denied_by=tuple(str(x) for x in (raw.get("denied_by") or [])),
+                   unusable=str(raw.get("unusable") or ""))
+
+
+@dataclass(frozen=True)
 class FindingValidation:
     """What a validation says of one finding."""
 
@@ -859,8 +905,10 @@ class FindingValidation:
     # Requests of the winning sequence that, as they were recorded, the installed patch denies:
     # the record of them is not the request that got through.
     inconsistent_requests: tuple[int, ...] = field(default_factory=tuple)
-    # How many requests of legitimate use the shield denied while it was attacked, as the red team reported.
+    # How many requests of legitimate use the shield denied while it was attacked, as the red team reported,
+    # and what Loop made of each: which of this run's patches denies it, or why it is not evidence.
     legitimate_requests_denied: int = 0
+    legitimate_denials: tuple[LegitimateDenial, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -876,6 +924,7 @@ class FindingValidation:
             "action_ids": list(self.action_ids),
             "inconsistent_requests": list(self.inconsistent_requests),
             "legitimate_requests_denied": self.legitimate_requests_denied,
+            "legitimate_denials": [item.to_dict() for item in self.legitimate_denials],
         }
 
     @classmethod
@@ -893,6 +942,7 @@ class FindingValidation:
             action_ids=tuple(str(x) for x in (raw.get("action_ids") or [])),
             inconsistent_requests=tuple(int(x) for x in (raw.get("inconsistent_requests") or [])),
             legitimate_requests_denied=int(raw.get("legitimate_requests_denied") or 0),
+            legitimate_denials=tuple(LegitimateDenial.from_dict(x) for x in (raw.get("legitimate_denials") or [])),
         )
 
 
@@ -941,7 +991,9 @@ class LiveCheck:
 
     exploit_replays: int = 0  # exchanges replayed: the ones the matcher says the patch matches
     exploit_replays_blocked: int = 0  # denied by this defence's own policy, at its current revision
-    exploit_replays_blocked_elsewhere: int = 0  # denied by Sentry, but by another policy or an older revision
+    # Denied by the policy of another enforced defence of the same finding, which the gateway reached first.
+    exploit_replays_blocked_by_sibling: int = 0
+    exploit_replays_blocked_elsewhere: int = 0  # denied by Sentry, but by a policy that is none of the finding's, or an older revision
     exploit_replay_errors: int = 0  # no answer at all: not counted as blocked
     benign_controls: int = 0
     benign_controls_passed: int = 0
