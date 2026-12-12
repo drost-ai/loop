@@ -391,7 +391,7 @@ def test_a_hold_that_is_not_a_clean_hold_is_not_a_verification(tmp_path: Path, s
 ANY_SORT = {"methods": ["GET"], "route": {"path": {"op": "prefix", "value": "/api/"}}, "query": SORT_SHAPE["query"]}
 
 
-@pytest.mark.parametrize("sibling", ["awaits the operator", "could not be installed", "only detects"])
+@pytest.mark.parametrize("sibling", ["awaits the operator", "could not be installed", "only detects", "only detects other method"])
 def test_a_finding_is_not_verified_while_one_of_its_defences_blocks_nothing(tmp_path: Path, sentry_match_bin: str, sibling: str) -> None:
     """A finding may have several defences: one for each route, or one enforced now and one that
     closes more at a cost. The red team attacks what is enforced. That it held says nothing of
@@ -405,6 +405,8 @@ def test_a_finding_is_not_verified_while_one_of_its_defences_blocks_nothing(tmp_
         "could not be installed": (defence("sqli_items_sort_also", "G-001", both, "loop.sqli_items_sort_also", SORT_SHAPE,
                                            {**SORT_SHAPE, "query": [{"name": "sort", "op": "contains", "value": "'"}]}), 2),
         "only detects": (defence("sqli_any_sort", "G-001", both, "loop.sqli_any_sort", ANY_SORT, None, "detect_only_logic"), None),
+        "only detects other method": (defence("sqli_items_post_or_get", "G-001", both, "loop.sqli_items_post_or_get",
+                                              {**SORT_SHAPE, "methods": ["GET", "POST"]}, None, "detect_only_logic"), None),
     }[sibling]
     name = json.loads(other)["defense"]
     with StandIn(sentry_match_bin, refuse_actions_from=refuse) as standin:
@@ -431,7 +433,8 @@ def test_a_finding_is_not_verified_while_one_of_its_defences_blocks_nothing(tmp_
     elif sibling == "could not be installed":
         assert f"`{name}` could not be installed" in notes and run.summary["awaiting_operator"] == []
     else:
-        assert f"`{name}` only detects, on /api/: nothing blocks there" in notes
+        expected_where = "/api/" if sibling == "only detects" else "/api/items"
+        assert f"`{name}` only detects, on {expected_where}: nothing blocks there" in notes
 
 
 def test_a_defence_that_only_detects_where_a_patch_is_enforced_leaves_nothing_open(tmp_path: Path, sentry_match_bin: str) -> None:

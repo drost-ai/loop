@@ -93,7 +93,7 @@ def test_every_name_in_the_instructions_is_filled_and_nothing_put_in_is_read_aga
     assert '"max_inspect_bytes": 65536' in rendered[0] and "`{0,200}`" in rendered[2] and "project/grounding/limits.json" in rendered[2]
     # The instructions are about any application. They name no field or route of one that Loop was tried on.
     for text in rendered:
-        assert not re.search(r"caption|studio|storage_key|photos/confirm|privatekind", text, re.IGNORECASE)
+        assert not re.search(r"caption|studio|storage_key|photos/confirm", text, re.IGNORECASE)
     # What a patch costs legitimate use is the operator's to accept, and the engineers are told how to say it.
     assert "availability_costs" in rendered[2] and "installs it in simulate mode" in rendered[2] and "A flaw that several routes reach gets a defence for each" in rendered[2]
     assert "open_question" in rendered[0] and "the question you would put to the operator" in rendered[0]

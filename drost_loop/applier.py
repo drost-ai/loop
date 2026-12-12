@@ -1231,12 +1231,27 @@ class LoopApplier:
     def _not_blocking(self, covering: list[Installed], enforced: list[Installed]) -> list[str]:
         """The defences of a finding that block nothing while another of its defences is enforced, each
         with why: a patch that waits for the operator, one that was refused or could not be installed,
-        a revision held back for its cost, and a defence that only detects on a route that no
-        enforced patch of the finding is on."""
-        def route(predicate: dict[str, Any]) -> str:
+        a revision held back for its cost, and a defence that only detects on a route or method that no
+        enforced patch of the finding blocks."""
+        def path_key(predicate: dict[str, Any]) -> str:
             return json.dumps((predicate.get("route") or {}).get("path") or {}, sort_keys=True)
 
-        patched = {route(item.spec.virtual_patch.predicate) for item in enforced}
+        def methods_of(predicate: dict[str, Any]) -> set[str] | None:
+            raw = predicate.get("methods")
+            return {str(m).upper() for m in raw} if raw else None
+
+        def covered_by_patch(det_pred: dict[str, Any]) -> bool:
+            pk = path_key(det_pred)
+            det_methods = methods_of(det_pred)
+            for patch_item in enforced:
+                vp_pred = patch_item.spec.virtual_patch.predicate
+                if path_key(vp_pred) != pk:
+                    continue
+                vp_methods = methods_of(vp_pred)
+                if vp_methods is None or (det_methods is not None and det_methods <= vp_methods):
+                    return True
+            return False
+
         out = []
         for item in covering:
             name = item.spec.name
@@ -1247,7 +1262,7 @@ class LoopApplier:
                                f"that the operator has not accepted ({accept})")
             elif item.spec.virtual_patch is None:
                 where = (item.spec.detection_rule.predicate.get("route") or {}).get("path") or {}
-                if route(item.spec.detection_rule.predicate) not in patched:
+                if not covered_by_patch(item.spec.detection_rule.predicate):
                     out.append(f"`{name}` only detects, on {where.get('value') or 'every route'}: nothing blocks there")
             elif item.awaiting_operator:
                 out.append(f"`{name}` is in simulate mode and denies nothing until the operator accepts what it costs ({accept})")
