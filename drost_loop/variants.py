@@ -21,6 +21,7 @@ import re
 import urllib.parse
 from dataclasses import dataclass, replace
 from email.message import Message
+from typing import Any
 
 from .contracts import HTTPExchange
 
@@ -60,6 +61,52 @@ def with_body(exchange: HTTPExchange, body: bytes, ctype: str | None = None) -> 
         else:
             own = ctype
     return replace(exchange, headers=headers, content_type=own, body="", body_base64=base64.b64encode(body).decode("ascii"))
+
+
+def schema_fields(api_schema: Any) -> dict[tuple[str, str], set[str]]:
+    """The fields each operation of an OpenAPI description takes: its query parameters and the
+    top-level properties of its request bodies, by method and path as the description writes it."""
+    out: dict[tuple[str, str], set[str]] = {}
+    if not isinstance(api_schema, dict):
+        return out
+
+    def properties(schema: Any, depth: int = 0) -> set[str]:
+        if not isinstance(schema, dict) or depth > 8:
+            return set()
+        if isinstance(ref := schema.get("$ref"), str) and ref.startswith("#/"):
+            node: Any = api_schema
+            for part in ref[2:].split("/"):
+                node = node.get(part.replace("~1", "/").replace("~0", "~")) if isinstance(node, dict) else None
+            return properties(node, depth + 1)
+        names = {str(name) for name in (schema.get("properties") or {})} if isinstance(schema.get("properties"), dict) else set()
+        for key in ("allOf", "anyOf", "oneOf"):
+            for part in schema.get(key) or []:
+                names |= properties(part, depth + 1)
+        return names
+
+    paths = api_schema.get("paths")
+    for path, item in (paths.items() if isinstance(paths, dict) else ()):
+        if not isinstance(item, dict) or not str(path).startswith("/"):
+            continue
+        for method, operation in item.items():
+            if str(method).lower() not in ("get", "put", "post", "delete", "patch") or not isinstance(operation, dict):
+                continue
+            names = {str(param.get("name")) for param in [*(item.get("parameters") or []), *(operation.get("parameters") or [])]
+                     if isinstance(param, dict) and param.get("in") == "query" and param.get("name")}
+            for media in ((operation.get("requestBody") or {}).get("content") or {}).values():
+                names |= properties(media.get("schema") if isinstance(media, dict) else None)
+            out.setdefault((str(method).upper(), str(path)), set()).update(names)
+    return out
+
+
+def route_holds(template: str, op: str, value: str) -> bool:
+    """Whether a route as an API description writes it (`/photos/{id}`) is one a predicate's route
+    clause names: the same path for `exact`, a path under it for `prefix`. A `{name}` segment of
+    the description stands for any segment."""
+    wanted, have = template.split("?", 1)[0].split("/"), (value if op == "exact" else value.rstrip("/")).split("/")
+    if len(wanted) != len(have) if op == "exact" else len(wanted) <= len(have):  # a prefix names what lies under it, not the path itself
+        return False
+    return all(a == b or (a.startswith("{") and a.endswith("}")) for a, b in zip(wanted, have, strict=False))
 
 
 def route_key(exchange: HTTPExchange) -> tuple[str, str]:

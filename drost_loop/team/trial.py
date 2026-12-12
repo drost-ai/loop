@@ -72,6 +72,16 @@ class Context:
     # The encodings each route is known to take: from every request of the bundle, what the
     # gateway has seen, and what the red team says of the application's routes.
     reads: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    # The fields each route is known to take, by method and path as its source writes it (a path may
+    # hold `{id}` segments): from the operator's API description and the red team's account of the routes.
+    fields: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+
+    def takes(self, predicate: dict[str, Any], name: str) -> bool:
+        """Whether the route a predicate names is known to take a field of this name."""
+        path = (predicate.get("route") or {}).get("path") or {}
+        methods = {str(method).upper() for method in predicate.get("methods") or []}
+        return any(name in names and (not methods or method in methods) and variants.route_holds(template, str(path.get("op")), str(path.get("value") or ""))
+                   for (method, template), names in self.fields.items())
 
     def benign_samples(self) -> list[dict[str, Any]]:
         return [exchange.sample(label, expect_match=False) for label, exchange in self.benign]
@@ -104,11 +114,12 @@ def whole(exchange: HTTPExchange) -> HTTPExchange:
 
 def context(bundle: FindingsBundle, matcher: Matcher | None, *, inspect_limit: int | None, max_conditions: int | None = None,
             bypasses: dict[str, list[tuple[HTTPExchange, ...]]] | None = None, operator_benign: list[HTTPExchange] | None = None,
-            route_content_types: dict[tuple[str, str], set[str]] | None = None, allow_site_wide: bool = False) -> Context:
+            route_content_types: dict[tuple[str, str], set[str]] | None = None, allow_site_wide: bool = False,
+            route_fields: dict[tuple[str, str], set[str]] | None = None) -> Context:
     """Build what a set of defences is judged against, from the bundle Loop holds."""
     bypasses = bypasses or {}
     ctx = Context(bundle=bundle, matcher=matcher, inspect_limit=inspect_limit, max_conditions=max_conditions, sequences={}, benign=[],
-                  benign_routes=set(), allow_site_wide=allow_site_wide)
+                  benign_routes=set(), allow_site_wide=allow_site_wide, fields=dict(route_fields or {}))
     limit = inspect_limit
 
     # Which encodings each route is known to read: every request of the bundle, and what the gateway has seen.

@@ -480,7 +480,7 @@ class Team:
             desired_mode=self.desired_mode, duration_seconds=self.duration_seconds, synthesizer_mode=self.synthesizer_mode,
             bypasses=self.bypasses, preview=self.preview if preview else None, taken_rule_names=self.project.taken_rule_names(),
             allow_site_wide=self.allow_site_wide_patches, operator_benign=self.project.operator_benign,
-            route_content_types=self.project.route_content_types())
+            route_content_types=self.project.route_content_types(), route_fields=self.project.route_fields())
 
     @property
     def bypasses(self) -> dict[str, list[tuple[HTTPExchange, ...]]]:

@@ -318,6 +318,16 @@ class Project:
             out.setdefault(key, set()).update(str(kind).split(";")[0].strip().lower() for kind in kinds or [])
         return out
 
+    def route_fields(self) -> dict[tuple[str, str], set[str]]:
+        """The fields each route is known to take, by method and path as its source writes it: from
+        the operator's API description and from what the red team says of the application's routes."""
+        out = variants.schema_fields(self.api_schema)
+        for route in self.bundle.attack_surface:
+            names = [item.get("name") if isinstance(item, dict) else item for item in route.get("fields") or []] if isinstance(route.get("fields"), list) else []
+            if route.get("method") and str(route.get("path") or "").startswith("/"):
+                out.setdefault((str(route["method"]).upper(), str(route["path"])), set()).update(str(name) for name in names if name)
+        return out
+
     def _folder(self, relative: str, *, shared: bool) -> None:
         """A folder of the case. A shared one can be written by the workbench's user, which is in
         the Synthesizer's group; the others only by the Synthesizer."""
@@ -345,7 +355,8 @@ class Project:
         """Every request a defence of this engagement is tried against, as things stand now."""
         limits = self.grounding.limits
         return trial.context(self.bundle, None, inspect_limit=limits.inspect_limit(), max_conditions=limits.max_predicate_conditions,
-                             bypasses=self.bypasses, operator_benign=self.operator_benign, route_content_types=self.route_content_types())
+                             bypasses=self.bypasses, operator_benign=self.operator_benign, route_content_types=self.route_content_types(),
+                             route_fields=self.route_fields())
 
     def learn(self, item: FindingValidation) -> int:
         """Take in a verdict. A sequence that got past is from now on one every defence of its

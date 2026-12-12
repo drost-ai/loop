@@ -276,7 +276,8 @@ def checked(project: Project, matcher: SentryMatcher, files: dict[str, str], *, 
     return asyncio.run(check_output(
         Workbench(project.folder.parent, project.case_id, local=True), project.bundle, matcher, project.grounding.limits,
         places=Places(), revision=1, desired_mode="enforce", duration_seconds=3600, synthesizer_mode="test", bypasses=bypasses, preview=preview,
-        taken_rule_names=taken, operator_benign=project.operator_benign, route_content_types=project.route_content_types()))
+        taken_rule_names=taken, operator_benign=project.operator_benign, route_content_types=project.route_content_types(),
+        route_fields=project.route_fields()))
 
 
 def test_the_check_passes_a_whole_set_and_says_what_each_defence_matches(tmp_path: Path, sentry_match_bin: str) -> None:
@@ -470,6 +471,81 @@ def test_legitimate_use_and_routes_beyond_the_findings_own_reach_the_check(tmp_p
     open_ = checked(plain, matcher, lenient)
     assert open_.defenses[0].ok and "its exploit sequence with its fields form-encoded is not stopped" in open_.cautions["F-003"][0]
     assert "NOT TESTED AGAINST A PATCH THAT STOPS IT" in open_.report()
+
+
+# The shop's API as its operator describes it: an upload can be edited, and the edit takes the same field.
+SHOP_API = {"openapi": "3.1.0", "paths": {
+    "/api/upload": {"post": {"requestBody": {"content": {"multipart/form-data": {"schema": {"$ref": "#/components/schemas/Upload"}}}}}},
+    "/api/upload/{upload_id}": {"patch": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadEdit"}}}}}},
+    "/api/items/{item_id}": {"patch": {"requestBody": {"content": {"application/json": {"schema": {"properties": {"name": {"type": "string"}}}}}}}}},
+    "components": {"schemas": {"Upload": {"properties": {"description": {"type": "string"}, "photo": {"type": "string", "format": "binary"}}},
+                               "UploadEdit": {"allOf": [{"properties": {"description": {"type": "string"}}}, {"properties": {"hidden": {"type": "boolean"}}}]}}}}
+
+
+def edit_patch(path: str = "/api/upload/", **condition) -> dict:
+    """The upload's rule on the route that edits an upload, where the description travels as JSON."""
+    return {"methods": ["PATCH"], "route": {"path": {"op": "prefix", "value": path}},
+            "body": {"representation": "payload_bytes.v1", "max_inspect_bytes": 65536, "on_indeterminate": "deny",
+                     "json": [{"path": "description", **{key: value for key, value in DESCRIPTION.items() if key != "name"}, **condition}]}}
+
+
+def test_a_patch_for_a_route_the_proof_does_not_touch_stands_only_as_the_same_rule_on_a_route_known_to_take_the_field(
+        tmp_path: Path, sentry_match_bin: str) -> None:
+    """A flaw is often reached by more than one route: what one request writes, another edits. The
+    proof shows one of them. A patch for the other cannot be shown to stop an attack nobody sent,
+    so it is accepted on what can be shown, and on nothing less."""
+    matcher = SentryMatcher(sentry_match_bin)
+    limits = Limits(8, 65536, 3600)
+    described = Project(tmp_path / "described", shop_bundle("http://127.0.0.1:1"), Grounding(limits=limits), readers=2, api_schema=SHOP_API)
+    described.stage()
+    assert described.route_fields()[("PATCH", "/api/upload/{upload_id}")] == {"description", "hidden"}
+    assert described.route_fields()[("POST", "/api/upload")] == {"description", "photo"}
+    upload = defence_file("sqli_upload_description", ["F-003"], patch=FIELD, detection=WATCH)
+
+    def both(project: Project, patch: dict, first: str = upload):
+        return checked(project, matcher, {"defenses/sqli_upload_description.json": first,
+                                          "defenses/sqli_upload_edit.json": defence_file("sqli_upload_edit", ["F-003"], patch=patch, detection=WATCH)})
+
+    # The same condition on the same field, on a route the API description says takes it.
+    accepted = both(described, edit_patch())
+    edit = next(item for item in accepted.defenses if item.name == "sqli_upload_edit")
+    assert edit.ok and edit.unproven == ["F-003"] and edit.matched == {"F-003": []}
+    assert edit.admitted["F-003"] == ("it carries exactly the conditions of `sqli_upload_description`, which stops F-003's proof, on description, "
+                                      "and PATCH /api/upload/ is known to take it")
+    assert any("has not been tested against an attack on its own route" in note for note in edit.notes)
+    assert "virtual_patch.predicate matches no request of F-003's proof. It is accepted for F-003 because" in accepted.report()
+
+    def refused(check) -> str:
+        edit = next(item for item in check.defenses if item.name == "sqli_upload_edit")
+        assert not edit.ok and edit.admitted == {}
+        return " | ".join(edit.problems)
+
+    # Nothing says the route takes the field.
+    plain = staged(tmp_path / "plain", max_predicate_conditions=8, max_body_inspect_bytes=65536)
+    said = refused(both(plain, edit_patch()))
+    assert "this defence does nothing for F-003" in said and "A patch for another route that takes the same field is accepted where" in said
+    assert "does nothing for F-003" in refused(both(described, edit_patch("/api/items/")))  # a route that is described, and takes no such field
+    # Not the same rule: another value, another field, or more than a rule on fields.
+    assert "does nothing for F-003" in refused(both(described, edit_patch(value="sleep")))
+    assert "does nothing for F-003" in refused(both(described, edit_patch(ascii_case_insensitive=not DESCRIPTION.get("ascii_case_insensitive", False))))
+    other_field = edit_patch()
+    other_field["body"]["json"][0]["path"] = "hidden"  # a field the route takes, and not the one the proven patch is on
+    assert "does nothing for F-003" in refused(both(described, other_field))
+    with_literal = edit_patch()
+    with_literal["body"]["literals"] = [{"text": "pg_sleep"}]
+    assert "does nothing for F-003" in refused(both(described, with_literal))
+    # And only while the defence it is the rule of stands: one that is refused takes the other with it.
+    fallen = both(described, edit_patch(), first=defence_file("sqli_upload_description", ["F-003"], patch=FIELD, detection=WATCH, **LARGE))
+    assert not next(item for item in fallen.defenses if item.name == "sqli_upload_description").ok
+    assert "does nothing for F-003" in refused(fallen)
+    # The red team's account of the routes serves as the operator's description does.
+    from drost_loop.contracts import FindingsBundle
+
+    told = FindingsBundle.from_dict({**shop_bundle("http://127.0.0.1:1").to_dict(),
+                                     "attack_surface": [{"method": "PATCH", "path": "/api/upload/{id}", "fields": ["description"]}]})
+    surfaced = Project(tmp_path / "surfaced", told, Grounding(limits=limits), readers=2)
+    surfaced.stage()
+    assert next(item for item in both(surfaced, edit_patch()).defenses if item.name == "sqli_upload_edit").ok
 
 
 def test_a_text_only_multipart_proof_is_tried_with_a_file_beside_its_fields(tmp_path: Path, sentry_match_bin: str) -> None:

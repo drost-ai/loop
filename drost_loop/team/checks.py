@@ -92,6 +92,11 @@ class DefenseCheck:
     costs_matched: list[str] = field(default_factory=list)  # the declared legitimate requests its patch does deny
     # The matcher's answer for every request each predicate was put to, matched or not: "patch" and "detection".
     answers: dict[str, dict[str, SampleResult]] = field(default_factory=dict)
+    # The findings it lists whose requests its patch matches none of. That is a defence that does
+    # nothing for the finding, unless it is another defence's rule on another route that takes the
+    # same field (`admitted`, with why): which the set decides, not the defence alone.
+    unproven: list[str] = field(default_factory=list)
+    admitted: dict[str, str] = field(default_factory=dict)
 
     def answered(self, labels: list[str]) -> str:
         """What the matcher said of these requests, for the predicate that acts: in words, for a report."""
@@ -223,6 +228,7 @@ async def check_output(
     allow_site_wide: bool = False,
     operator_benign: list[HTTPExchange] | None = None,
     route_content_types: dict[tuple[str, str], set[str]] | None = None,
+    route_fields: dict[tuple[str, str], set[str]] | None = None,
 ) -> OutputCheck:
     """Check the output folder as it stands. `bypasses` are, for each finding, the request
     sequences that got past its defences in earlier rounds: the set must stop those too."""
@@ -230,7 +236,8 @@ async def check_output(
     out = OutputCheck(findings=findings)
     folder = f"{places.output}/defenses"
     ctx = context(bundle, matcher, inspect_limit=limits.inspect_limit(), max_conditions=limits.max_predicate_conditions, bypasses=bypasses,
-                  operator_benign=operator_benign, route_content_types=route_content_types, allow_site_wide=allow_site_wide)
+                  operator_benign=operator_benign, route_content_types=route_content_types, allow_site_wide=allow_site_wide,
+                  route_fields=route_fields)
 
     listed = await bench.exec(f"ls -1A {folder} 2>/dev/null | head -n {MAX_DEFENSES * 4}", timeout=60)
     entries = [line for line in str(listed.get("output") or "").splitlines() if line.strip()]
@@ -392,10 +399,10 @@ async def judge(check: DefenseCheck, ctx: Context) -> None:
         check.detected[finding] = [at for at in range(len(proof.exchanges)) if proof.label(at) in check.detects]
         check.matched[finding] = [at for at in range(len(proof.exchanges)) if proof.label(at) in check.stopper]
         if not check.problems and not any(sequence.label(at) in acts for sequence in sequences for at in sequence.scored):
-            which = "virtual_patch.predicate" if spec.virtual_patch is not None else "detection_rule.predicate"
-            check.problems.append(f"{which} matches no request of {finding}'s exploit sequence, nor of any sequence that got past its "
-                                  f"defences: this defence does nothing for {finding} ({check.answered([proof.label(at) for at in proof.scored])}). "
-                                  "List in `findings` only what it acts on.")
+            if spec.virtual_patch is not None:
+                check.unproven.append(finding)  # decided with the set (`cover`): it may be another defence's rule on a route that takes the same field
+            else:
+                check.problems.append(_does_nothing(check, finding, ctx))
         for sequence in sequences:
             hits = [acts[sequence.label(at)] for at in sequence.scored if sequence.label(at) in acts]
             if hits and all(result.outcome == "indeterminate" for result in hits):
@@ -406,6 +413,59 @@ async def judge(check: DefenseCheck, ctx: Context) -> None:
             benign_controls=len(ctx.benign) if spec.virtual_patch is not None else 0, benign_controls_matched=matched_benign)
 
 
+def _does_nothing(check: DefenseCheck, finding: str, ctx: Context) -> str:
+    proof = ctx.sequences[finding][0]
+    which = "virtual_patch.predicate" if check.spec.virtual_patch is not None else "detection_rule.predicate"
+    return (f"{which} matches no request of {finding}'s exploit sequence, nor of any sequence that got past its "
+            f"defences: this defence does nothing for {finding} ({check.answered([proof.label(at) for at in proof.scored])}). "
+            "List in `findings` only what it acts on. A patch for another route that takes the same field is accepted where it "
+            "carries exactly the conditions of a patch of this finding that does stop its proof, and the API description or the "
+            "red team's account of the routes shows that route takes the field.")
+
+
+def _field_conditions(predicate: dict[str, Any]) -> frozenset[tuple[str, str, str, bool]] | None:
+    """A predicate's conditions on named fields, wherever the field travels (the query, a part, a form
+    field, a JSON field), as (name, operator, value, case-insensitive). None when the predicate
+    also judges something that is not a named field, so that it cannot be called the same rule as
+    another by its fields alone."""
+    body = predicate.get("body") or {}
+    if predicate.get("headers") or predicate.get("source") or body.get("literals") or body.get("pattern"):
+        return None
+    out = set()
+    for item in [*(predicate.get("query") or []), *(body.get("form") or []), *(body.get("multipart") or []), *(body.get("json") or [])]:
+        if (item.get("field") or "value") != "value":
+            return None  # a condition on a part's file name or type is not a condition on a field's value
+        out.add((str(item.get("name") or item.get("path") or ""), str(item.get("op") or ""), str(item.get("value") or ""), bool(item.get("ascii_case_insensitive"))))
+    return frozenset(out) if out else None
+
+
+def _same_rule_elsewhere(check: DefenseCheck, finding: str, out: OutputCheck, ctx: Context) -> str:
+    """Why a patch that matches no request of a finding may still be installed for it, "" if it may
+    not. A flaw is often reached by more than one route: the field a proof wrote through one
+    request is written by another too. The proof shows one. A patch for the other cannot be shown
+    to stop an attack that was never sent, so it is admitted only on what can be shown: that it is,
+    condition for condition, a patch of this finding that does stop the proof, and that its route
+    is known to take the field."""
+    patch = check.spec.virtual_patch.predicate
+    mine = _field_conditions(patch)
+    if not mine:
+        return ""
+    for other in out.defenses:
+        if other is check or not other.ok or other.spec is None or other.spec.virtual_patch is None:
+            continue
+        if finding not in other.spec.finding_ids or finding in other.unproven:
+            continue
+        theirs = other.spec.virtual_patch.predicate
+        if _field_conditions(theirs) != mine or (theirs.get("route") == patch.get("route") and theirs.get("methods") == patch.get("methods")):
+            continue
+        names = sorted({name for name, _op, _value, _fold in mine})
+        if all(ctx.takes(patch, name) for name in names):
+            where = ((patch.get("route") or {}).get("path") or {}).get("value")
+            return (f"it carries exactly the conditions of `{other.name}`, which stops {finding}'s proof, on {', '.join(names)}, and "
+                    f"{' '.join(patch.get('methods') or ['every method'])} {where} is known to take {'them' if len(names) > 1 else 'it'}")
+    return ""
+
+
 def cover(out: OutputCheck, ctx: Context) -> None:
     """What the defences stop between them. For every finding, the patches of the passing
     defences that list it must stop every required form of every sequence, and their rules must
@@ -414,6 +474,18 @@ def cover(out: OutputCheck, ctx: Context) -> None:
     refused: dict[str, set[str]] = {}
     while True:
         changed = False
+        # A patch that matches no request of a finding it lists stands only as another defence's rule on another
+        # route, and only while that defence stands.
+        for check in out.defenses:
+            for finding in check.unproven:
+                if not check.ok:
+                    continue
+                if why := _same_rule_elsewhere(check, finding, out, ctx):
+                    check.admitted[finding] = why
+                else:
+                    check.admitted.pop(finding, None)
+                    check.problems.append(_does_nothing(check, finding, ctx))
+                    changed = True
         for finding in out.findings:
             covering = [check for check in out.defenses if check.ok and finding in check.spec.finding_ids]
             if not covering:
@@ -445,6 +517,10 @@ def cover(out: OutputCheck, ctx: Context) -> None:
         if not changed:
             break
 
+    for check in out.defenses:
+        for finding, why in (check.admitted.items() if check.ok else ()):
+            check.notes.append(f"virtual_patch.predicate matches no request of {finding}'s proof. It is accepted for {finding} because {why}. "
+                               "It has not been tested against an attack on its own route.")
     out.residuals, out.cautions = left_open([check for check in out.defenses if check.ok], ctx)
 
 

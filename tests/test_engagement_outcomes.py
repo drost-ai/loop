@@ -417,6 +417,36 @@ def test_two_patches_of_one_finding_that_match_the_same_request_are_one_defence_
         assert "`sqli_items_sort_quote`'s own policy was not itself seen to deny it" in receipt.notes
 
 
+def test_the_rule_of_a_proven_patch_is_installed_on_a_second_route_that_takes_the_field(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The proof writes the description through the upload. The operator's API description says an
+    edit takes the same field. The team gives the edit the upload's rule, and Loop installs it
+    before anybody has got past there: it would otherwise take the red team a round to show it."""
+    api = {"openapi": "3.1.0", "paths": {"/api/upload/{upload_id}": {"patch": {"requestBody": {"content": {"application/json": {"schema": {
+        "properties": {"description": {"type": "string"}}}}}}}}}}
+    upload = defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, UPLOAD_FIELD)
+    rule = UPLOAD_FIELD["body"]["form"][0]
+    on_edit = {"methods": ["PATCH"], "route": {"path": {"op": "prefix", "value": "/api/upload/"}},
+               "body": {"representation": "payload_bytes.v1", "max_inspect_bytes": 65536, "on_indeterminate": "deny",
+                        "json": [{"path": rule["name"], **{key: value for key, value in rule.items() if key != "name"}}]}}
+    edit = defence("sqli_upload_edit", "G-001", ["F-003"], "loop.sqli_upload_edit", UPLOAD_DETECT, on_edit)
+    files = {"defenses/sqli_upload_description.json": upload, "defenses/sqli_upload_edit.json": edit}
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-003")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER, api_schema=api, programs=small_team(("F-003",), files),
+                             verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
+        patched = sorted((action["request"]["deny"]["methods"][0], action["request"]["deny"]["route"]["path"]["value"]) for action in standin.enforced())
+    assert patched == [("PATCH", "/api/upload/"), ("POST", "/api/upload")]
+    receipt = run.receipts["F-003"]
+    assert receipt.final_state == "enforced_verified" and receipt.defense_name == "sqli_upload_description"
+    assert [(item["name"], item["state"]) for item in receipt.defenses] == [("sqli_upload_description", "enforced"), ("sqli_upload_edit", "enforced")]
+    # Only the patch that matches the proof was replayed for. The other is said to be what it is: the same rule, untested where it stands.
+    assert (receipt.live_check.exploit_replays, receipt.live_check.exploit_replays_blocked) == (1, 1)
+    assert ("`sqli_upload_edit` matches no request of F-003's proof. It is installed for F-003 because it carries exactly the conditions of "
+            "`sqli_upload_description`, which stops F-003's proof, on description, and PATCH /api/upload/ is known to take it") in receipt.notes
+    assert "It has not been tested against an attack on its own route" in receipt.notes
+    assert "project/grounding/api_schema.json" in run.programs["E1"].prompts[0] or (run.case / "project" / "grounding" / "api_schema.json").exists()
+
+
 def test_a_denial_of_legitimate_use_belongs_to_the_patch_that_denies_it(tmp_path: Path, sentry_match_bin: str) -> None:
     """The red team reports what it saw denied while it attacked one finding. Every patch of the
     run is in force then. The denial is about the patch that denies the request, whichever finding

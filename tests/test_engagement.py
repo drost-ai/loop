@@ -262,7 +262,7 @@ class Run:
 
 
 def run_engagement(tmp_path: Path, standin: Any, sentry_match_bin: str, bundle: FindingsBundle | None, *, verifier=None, programs=None,
-                   shape: Shape = SHAPE, resume: str | None = None, accept: tuple[str, ...] = (), **cfg: Any) -> Run:
+                   shape: Shape = SHAPE, resume: str | None = None, accept: tuple[str, ...] = (), api_schema: dict | None = None, **cfg: Any) -> Run:
     """Take a bundle through the whole loop, or take up the run `resume` in the same `tmp_path`, with the
     costs of the defences in `accept` accepted. `standin` says where Sentry is: `url` is its platform
     API, and `gateway_url` and `token` are given when they are not the stand-in's."""
@@ -282,7 +282,7 @@ def run_engagement(tmp_path: Path, standin: Any, sentry_match_bin: str, bundle: 
         await ready.wait()
         sentry = SentryClient(standin.url, getattr(standin, "token", "test-token"))
         settings = SynthesizerSettings(state_dir=tmp_path / "state", cases_dir=cases, providers_yaml=ROOT / "providers.yaml",
-                                       workbench_socket=socket_path, shape=shape)
+                                       workbench_socket=socket_path, shape=shape, api_schema=api_schema)
         engine = SynthesizerEngine(settings, sentry, SentryMatcher(sentry_match_bin), provider_override=program)
         await engine.start()
         try:

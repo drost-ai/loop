@@ -85,3 +85,20 @@ def test_requests_of_one_route_have_one_key() -> None:
     assert key("GET", "/api/verification/submit") == ("GET", "/api/verification/submit")
     assert key("GET", "/api/internationalisation-settings") == ("GET", "/api/internationalisation-settings")
     assert key("POST", "/api/orders/1234") != key("PATCH", "/api/orders/1234")
+
+
+def test_a_described_route_is_matched_to_the_route_a_predicate_names() -> None:
+    from drost_loop.variants import route_holds, schema_fields
+
+    assert route_holds("/api/upload/{upload_id}", "prefix", "/api/upload/") and route_holds("/api/upload/{id}/tags", "prefix", "/api/upload/")
+    assert route_holds("/api/upload/{upload_id}", "exact", "/api/upload/7f3a") and route_holds("/api/upload", "exact", "/api/upload")
+    assert not route_holds("/api/upload", "prefix", "/api/upload/") and not route_holds("/api/uploads/{id}", "prefix", "/api/upload/")
+    assert not route_holds("/api/upload/{id}/tags", "exact", "/api/upload/7f3a") and not route_holds("/api/items/{id}", "exact", "/api/upload/1")
+    fields = schema_fields({"paths": {"/a/{id}": {"parameters": [{"in": "query", "name": "fmt"}, {"in": "path", "name": "id"}],
+                                                 "get": {"parameters": [{"in": "query", "name": "sort"}]},
+                                                 "put": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/A"}}}}}},
+                                      "x-internal": {"get": {}}},
+                            "components": {"schemas": {"A": {"allOf": [{"$ref": "#/components/schemas/B"}, {"properties": {"note": {}}}]},
+                                                       "B": {"properties": {"title": {}}}}}})
+    assert fields == {("GET", "/a/{id}"): {"fmt", "sort"}, ("PUT", "/a/{id}"): {"fmt", "note", "title"}}
+    assert schema_fields(None) == {} and schema_fields({"paths": "x"}) == {}

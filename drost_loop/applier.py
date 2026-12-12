@@ -626,6 +626,9 @@ class LoopApplier:
         """
         spec, cfg = accepted.spec, self.cfg
         inst = Installed(accepted)
+        for finding, why in (getattr(accepted.check, "admitted", None) or {}).items():
+            inst.notes.append(f"`{accepted.spec.name}` matches no request of {finding}'s proof. It is installed for {finding} because {why}. "
+                              "It has not been tested against an attack on its own route.")
         replaced = False  # the revision's patch has taken the place of the installed one
         simulated_id = ""
         try:
