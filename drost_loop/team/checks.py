@@ -519,8 +519,10 @@ def cover(out: OutputCheck, ctx: Context) -> None:
 
     for check in out.defenses:
         for finding, why in (check.admitted.items() if check.ok else ()):
-            check.notes.append(f"virtual_patch.predicate matches no request of {finding}'s proof. It is accepted for {finding} because {why}. "
-                               "It has not been tested against an attack on its own route.")
+            note = (f"virtual_patch.predicate matches no request of {finding}'s proof. It is accepted for {finding} because {why}. "
+                    "It has not been tested against an attack on its own route.")
+            if note not in check.notes:  # the set is gone over again after Sentry's previews
+                check.notes.append(note)
     out.residuals, out.cautions = left_open([check for check in out.defenses if check.ok], ctx)
 
 
