@@ -87,7 +87,7 @@ Copy [examples/loop-config.example.json](examples/loop-config.example.json) into
 ### 4. Run with Docker Compose (Two-Container Isolation)
 
 ```bash
-docker build -t drost-loop:0.4.1 .
+docker build -t drost-loop:0.4.2 .
 
 # Start the networkless workbench daemon
 LOOP_SECRETS_DIR=/path/to/secrets docker compose up -d workbench
