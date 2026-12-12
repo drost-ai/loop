@@ -28,6 +28,9 @@ PAYLOAD_JOB_ACCEPTED = "drost.loop.job-accepted.v1"
 PAYLOAD_JOB_STATUS_REQUEST = "drost.loop.job-status-request.v1"
 PAYLOAD_JOB_STATUS_RESPONSE = "drost.loop.job-status-response.v1"
 
+# Adversarial server allows up to 2 x 1260s (2520s) for containerized bundle/verdict extraction.
+EXTRACTION_WAIT_HEADROOM_SECONDS = 2600.0
+
 
 class AdversarialLoopError(Exception):
     pass
@@ -43,7 +46,7 @@ class AdversarialLoopClient:
         ca_cert_file: str | Path | None = None,
         client_cert_file: str | Path | None = None,
         client_key_file: str | Path | None = None,
-        timeout: float = 30.0,
+        timeout: float = 60.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.customer_identity = customer_identity
@@ -120,13 +123,22 @@ class AdversarialLoopClient:
         )
         job_id = str(accepted["job_id"])
         deadline = time.monotonic() + max_wait_seconds
+        transient_poll_failures = 0
         while time.monotonic() < deadline:
-            status_rec = self._sealed_post(
-                "/v1/loop/jobs/status",
-                PAYLOAD_JOB_STATUS_REQUEST,
-                {"job_id": job_id},
-                PAYLOAD_JOB_STATUS_RESPONSE,
-            )
+            try:
+                status_rec = self._sealed_post(
+                    "/v1/loop/jobs/status",
+                    PAYLOAD_JOB_STATUS_REQUEST,
+                    {"job_id": job_id},
+                    PAYLOAD_JOB_STATUS_RESPONSE,
+                )
+                transient_poll_failures = 0
+            except AdversarialLoopError as err:
+                transient_poll_failures += 1
+                if not str(err).startswith("Transport error ") or transient_poll_failures > 3:
+                    raise
+                time.sleep(poll_interval)
+                continue
             st = status_rec.get("status")
             if st == "completed":
                 return status_rec
@@ -158,7 +170,11 @@ class AdversarialLoopClient:
         }
         if scope_notes:
             body["scope_notes"] = scope_notes
-        wait_cap = (max_duration_seconds + 1500.0) if max_duration_seconds > 0 else 14400.0
+        wait_cap = (
+            (max_duration_seconds + EXTRACTION_WAIT_HEADROOM_SECONDS)
+            if max_duration_seconds > 0
+            else 14400.0
+        )
         rec = self._submit_and_wait(
             body,
             poll_interval=poll_interval,
@@ -172,6 +188,7 @@ class AdversarialLoopClient:
         attempt_dir: str,
         target_id: str,
         poll_interval: float = 2.0,
+        max_wait_seconds: float = EXTRACTION_WAIT_HEADROOM_SECONDS,
     ) -> FindingsBundle:
         rec = self._submit_and_wait(
             {
@@ -180,7 +197,7 @@ class AdversarialLoopClient:
                 "target_id": target_id,
             },
             poll_interval=poll_interval,
-            max_wait_seconds=420,
+            max_wait_seconds=max_wait_seconds,
         )
         return FindingsBundle.from_dict(rec["findings_bundle"])
 
@@ -193,7 +210,11 @@ class AdversarialLoopClient:
         max_duration_seconds: int = 1800,
         poll_interval: float = 4.0,
     ) -> BypassVerdict:
-        wait_cap = (max_duration_seconds + 1500.0) if max_duration_seconds > 0 else 7200.0
+        wait_cap = (
+            (max_duration_seconds + EXTRACTION_WAIT_HEADROOM_SECONDS)
+            if max_duration_seconds > 0
+            else 7200.0
+        )
         rec = self._submit_and_wait(
             {
                 "action": "run_bypass_verification",

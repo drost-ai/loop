@@ -8,6 +8,11 @@ from pathlib import Path
 
 import pytest
 
+from drost_loop.adversarial_client import (
+    EXTRACTION_WAIT_HEADROOM_SECONDS,
+    AdversarialLoopClient,
+    AdversarialLoopError,
+)
 from drost_loop.envelope import generate_loop_identity, open_loop_envelope, seal_loop_envelope
 
 
@@ -163,3 +168,30 @@ fs.writeFileSync(`${dir}/ts_sealed.json`, JSON.stringify({
         expected_payload_type="drost.loop.interop-reply.v1",
     )
     assert opened_in_py["body"] == {"ok": True, "echoed": "shop-demo"}
+
+
+def test_adversarial_client_extraction_headroom_and_transient_poll_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Extraction wait budget covers the 2x1260s server retry budget and retries transient status blips."""
+    assert EXTRACTION_WAIT_HEADROOM_SECONDS >= 2520.0
+    _, adv_pub = generate_loop_identity("adversarial", key_id="adv-node-02")
+    cust_priv, _ = generate_loop_identity("customer", key_id="cust-app-02")
+    client = AdversarialLoopClient(
+        "https://adversarial.example.invalid:9443",
+        customer_identity=cust_priv,
+        adversarial_public=adv_pub,
+    )
+
+    calls: list[str] = []
+
+    def fake_sealed_post(path: str, payload_type: str, body: dict, expected_reply_type: str) -> dict:
+        calls.append(path)
+        if path == "/v1/loop/jobs":
+            return {"job_id": "job_test_01", "status": "running"}
+        if len(calls) <= 3:
+            raise AdversarialLoopError("Transport error on /v1/loop/jobs/status: temporary reset")
+        return {"job_id": "job_test_01", "status": "completed"}
+
+    monkeypatch.setattr(client, "_sealed_post", fake_sealed_post)
+    res = client._submit_and_wait({"action": "extract_existing_attempt"}, poll_interval=0.01, max_wait_seconds=5.0)
+    assert res["status"] == "completed"
+    assert len(calls) == 4
