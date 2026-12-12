@@ -28,8 +28,8 @@ PAYLOAD_JOB_ACCEPTED = "drost.loop.job-accepted.v1"
 PAYLOAD_JOB_STATUS_REQUEST = "drost.loop.job-status-request.v1"
 PAYLOAD_JOB_STATUS_RESPONSE = "drost.loop.job-status-response.v1"
 
-# Adversarial server allows up to 2 x 1260s (2520s) for containerized bundle/verdict extraction.
-EXTRACTION_WAIT_HEADROOM_SECONDS = 2600.0
+# Adversarial server allows up to 2 x 1620s (3240s) for containerized bundle/verdict extraction.
+EXTRACTION_WAIT_HEADROOM_SECONDS = 3400.0
 
 
 class AdversarialLoopError(Exception):
