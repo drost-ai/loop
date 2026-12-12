@@ -87,18 +87,34 @@ def test_requests_of_one_route_have_one_key() -> None:
     assert key("POST", "/api/orders/1234") != key("PATCH", "/api/orders/1234")
 
 
-def test_a_described_route_is_matched_to_the_route_a_predicate_names() -> None:
-    from drost_loop.variants import route_holds, schema_fields
+def test_what_is_known_of_a_route_is_read_from_an_api_description_and_matched_to_a_route_clause() -> None:
+    from drost_loop.variants import encoding, route_covers, route_lead, schema_operations, template
 
-    assert route_holds("/api/upload/{upload_id}", "prefix", "/api/upload/") and route_holds("/api/upload/{id}/tags", "prefix", "/api/upload/")
-    assert route_holds("/api/upload/{upload_id}", "exact", "/api/upload/7f3a") and route_holds("/api/upload", "exact", "/api/upload")
-    assert not route_holds("/api/upload", "prefix", "/api/upload/") and not route_holds("/api/uploads/{id}", "prefix", "/api/upload/")
-    assert not route_holds("/api/upload/{id}/tags", "exact", "/api/upload/7f3a") and not route_holds("/api/items/{id}", "exact", "/api/upload/1")
-    fields = schema_fields({"paths": {"/a/{id}": {"parameters": [{"in": "query", "name": "fmt"}, {"in": "path", "name": "id"}],
-                                                 "get": {"parameters": [{"in": "query", "name": "sort"}]},
-                                                 "put": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/A"}}}}}},
-                                      "x-internal": {"get": {}}},
-                            "components": {"schemas": {"A": {"allOf": [{"$ref": "#/components/schemas/B"}, {"properties": {"note": {}}}]},
-                                                       "B": {"properties": {"title": {}}}}}})
-    assert fields == {("GET", "/a/{id}"): {"fmt", "sort"}, ("PUT", "/a/{id}"): {"fmt", "note", "title"}}
-    assert schema_fields(None) == {} and schema_fields({"paths": "x"}) == {}
+    # However a source writes a segment that stands for one object, it is one route.
+    assert template("/a/{photo_id}/tags") == template("/a/:id/tags") == template("/a/<id>/tags") == template("/a/1041/tags") == "/a/{id}/tags"
+    assert template("/a/b?x=1") == "/a/b" and route_lead("/a/{id}/tags") == "/a/" and route_lead("/a/b") == "/a/b"
+    assert (encoding("application/json; charset=utf-8"), encoding("application/merge-patch+json"), encoding("multipart/form-data; boundary=x"),
+            encoding("application/x-www-form-urlencoded"), encoding("Application/Octet-Stream")) == ("json", "json", "multipart", "form", "application/octet-stream")
+
+    # A prefix is compared as Sentry compares it, character by character: it covers a route some path of which begins with it.
+    assert route_covers("/api/upload/{id}", "prefix", "/api/upload/") and route_covers("/api/upload/{id}/tags", "prefix", "/api/upload/")
+    assert route_covers("/api/upload/{id}", "prefix", "/api/") and route_covers("/api/upload/{id}", "prefix", "/api/up")
+    assert route_covers("/api/upload/{id}", "prefix", "/api/upload/7f") and route_covers("/api/upload", "prefix", "/api/upload")
+    assert not route_covers("/api/upload", "prefix", "/api/upload/") and not route_covers("/api/items/{id}", "prefix", "/api/upload/")
+    assert route_covers("/api/upload/{id}", "exact", "/api/upload/7f3a") and route_covers("/api/upload", "exact", "/api/upload")
+    assert not route_covers("/api/upload/{id}/tags", "exact", "/api/upload/7f3a") and not route_covers("/api/items/{id}", "exact", "/api/upload/1")
+
+    known = schema_operations({"paths": {"/a/{thing_id}": {"parameters": [{"in": "query", "name": "fmt"}, {"in": "path", "name": "thing_id"}],
+                                                          "get": {"parameters": [{"in": "query", "name": "sort"}]},
+                                                          "put": {"requestBody": {"content": {
+                                                              "application/json": {"schema": {"$ref": "#/components/schemas/A"}},
+                                                              "multipart/form-data": {"schema": {"properties": {"note": {}, "file": {}}}},
+                                                              "application/octet-stream": {}}}}},
+                                         "x-internal": {"get": {}}},
+                               "components": {"schemas": {"A": {"allOf": [{"$ref": "#/components/schemas/B"}, {"properties": {"note": {}}}]},
+                                                          "B": {"properties": {"title": {}}}}}})
+    assert set(known) == {("GET", "/a/{id}"), ("PUT", "/a/{id}")}
+    assert known[("GET", "/a/{id}")].fields == {"fmt": {"query"}, "sort": {"query"}} and known[("GET", "/a/{id}")].bodies == set()
+    assert known[("PUT", "/a/{id}")].fields == {"fmt": {"query"}, "title": {"json"}, "note": {"json", "multipart"}, "file": {"multipart"}}
+    assert known[("PUT", "/a/{id}")].bodies == {"json", "multipart", "application/octet-stream"}
+    assert schema_operations(None) == {} and schema_operations({"paths": "x"}) == {}

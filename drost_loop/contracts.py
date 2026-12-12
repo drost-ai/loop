@@ -151,7 +151,7 @@ class HTTPExchange:
         that does not parse. Exact bytes (`body_base64`) are taken as they are."""
         if self.body_base64 or not self.body:
             return ""
-        kind, _, rest = (self.content_type or next((v for k, v in self.headers.items() if k.lower() == "content-type"), "")).partition(";")
+        kind, _, rest = self.sent_content_type().partition(";")
         kind = kind.strip().lower()
         if kind.startswith("multipart/"):
             boundary = next((part.split("=", 1)[1].strip().strip('"') for part in rest.split(";") if part.strip().lower().startswith("boundary=")), "")
@@ -231,6 +231,11 @@ class HTTPExchange:
         if self.raw_query:
             return self.raw_query.lstrip("?")
         return urllib.parse.urlencode(self.query) if self.query else ""
+
+    def sent_content_type(self) -> str:
+        """The Content-Type that goes on the wire: the header where the request has one, and
+        `content_type` only where it has none (`wire_headers`)."""
+        return next((value for name, value in self.wire_headers().items() if name.lower() == "content-type"), "")
 
     def wire_headers(self) -> dict[str, str]:
         """The headers that are sent. A header whose value is a placeholder for a credential the
@@ -429,7 +434,8 @@ class FindingsBundle:
     # application, beyond each finding's own controls, as real as the red team can make them
     # (realistic sizes, ordinary text). They are tested as benign controls are. `attack_surface`:
     # the application's routes as the red team learned them, each {"method", "path", and
-    # optionally "content_types", "fields", "note"}: what else may carry the same attack.
+    # optionally "content_types", "fields", "note"}: what else may carry the same attack. A field is a
+    # name, or {"name", "in"} where it is known how it travels: "query", "json", "form" or "multipart".
     legitimate_use: tuple[HTTPExchange, ...] = field(default_factory=tuple)
     attack_surface: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     format: str = FORMAT_FINDINGS_BUNDLE
@@ -876,14 +882,19 @@ class LegitimateDenial:
     denied_by: tuple[str, ...] = field(default_factory=tuple)
     # Why the request is not evidence, when it is not: it cannot have been on the wire as recorded.
     unusable: str = ""
+    # The request itself, where it is evidence: from then on it stands for legitimate use, and a run
+    # that is resumed must still hold it against every later revision.
+    exchange: HTTPExchange | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"request": self.request, "denied_by": list(self.denied_by), "unusable": self.unusable}
+        return {"request": self.request, "denied_by": list(self.denied_by), "unusable": self.unusable,
+                **({"exchange": self.exchange.to_dict()} if self.exchange is not None else {})}
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "LegitimateDenial":
         return cls(request=str(raw.get("request") or ""), denied_by=tuple(str(x) for x in (raw.get("denied_by") or [])),
-                   unusable=str(raw.get("unusable") or ""))
+                   unusable=str(raw.get("unusable") or ""),
+                   exchange=HTTPExchange.from_dict(raw["exchange"]) if isinstance(raw.get("exchange"), dict) else None)
 
 
 @dataclass(frozen=True)

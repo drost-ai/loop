@@ -155,6 +155,9 @@ class Installed:
     policy_revision: int = 0
     action_state: str = ""  # the action's state on Sentry, as last seen
     sentry_verification: str = ""  # Sentry's own verification of the action, by its own probes
+    # The other policies that answered a probe of that verification which did not pass: what a Sentry
+    # that judges a probe by the first policy to answer makes of two patches that deny the same request.
+    verification_answered_by: tuple[str, ...] = ()
     expires_at: str = ""  # when that action expires, as Sentry says
     granted_seconds: float = 0.0  # how long Sentry gave the action when Loop created it: it may be less than was asked
     # The actions this one renewed: the same patch, as earlier revisions of the same policy, with no
@@ -334,7 +337,7 @@ class LoopApplier:
             return
 
         engagement.round = ckpt.synthesis_round
-        wanted = {name: await engagement.rebuild_accepted(name, item["text"], item["revision"]) for name, item in ckpt.accepted_texts.items()}
+        wanted = await engagement.rebuild_set(ckpt.accepted_texts)
         run.result = SynthesisResult(
             round=ckpt.synthesis_round, defenses=wanted, changed=set(ckpt.changed), removed=set(ckpt.removed),
             unaddressed=dict(ckpt.unaddressed), uncovered=dict(ckpt.uncovered), notes=[], model_calls=ckpt.model_calls,
@@ -397,7 +400,11 @@ class LoopApplier:
     def _seen(self, inst: Installed, action: dict[str, Any]) -> None:
         """Record what Sentry says of a defence's action."""
         inst.action_state = str(action.get("state") or "")
-        inst.sentry_verification = str((action.get("verification") or {}).get("state") or "")
+        verification = action.get("verification") or {}
+        inst.sentry_verification = str(verification.get("state") or "")
+        inst.verification_answered_by = tuple(sorted({
+            str(probe["policy_id"]) for probe in verification.get("probes") or []
+            if isinstance(probe, dict) and not probe.get("passed") and probe.get("policy_id") and probe["policy_id"] != action.get("policy_id")}))
         inst.expires_at = str(action.get("expires_at") or inst.expires_at or "")
         if action.get("policy_id"):
             inst.policy_id, inst.policy_revision = str(action["policy_id"]), int(action.get("policy_revision") or 0)
@@ -1190,10 +1197,9 @@ class LoopApplier:
                 said, note = "inconclusive", "The attempt was cut short before it was complete: that nothing got past so far is not a verdict."
             denials: tuple[LegitimateDenial, ...] = ()
             if verdict.legitimate_requests_denied:
+                # What was on the wire, and was denied, is from now on a request no patch may deny without saying so:
+                # the engagement takes it in with the verdict (`learn`), now and when the run is resumed.
                 denials = await self._attribute(run, verdict.legitimate_requests_denied)
-                # What was on the wire, and was denied, is from now on a request no patch may deny without saying so.
-                run.engagement.legitimate(tuple(exchange for exchange, denial in zip(verdict.legitimate_requests_denied, denials, strict=True)
-                                                if not denial.unusable))
                 note = (note + " " + self._denials_said(denials)).strip()
             if said == "shield_bypassed":
                 flaws = await self._proof_flaws(covering, finding, verdict.winning_bypass_sequence)
@@ -1231,7 +1237,8 @@ class LoopApplier:
                 for result in report.results:
                     if result.matched:
                         denied_by[int(result.label.split(":")[1])].append(f"{inst.spec.name}@{inst.spec.revision}")
-        return tuple(LegitimateDenial(request=f"{exchange.method} {exchange.path}", denied_by=tuple(denied_by.get(at, ())), unusable=exchange.wire_fault())
+        return tuple(LegitimateDenial(request=f"{exchange.method} {exchange.path}", denied_by=tuple(denied_by.get(at, ())), unusable=exchange.wire_fault(),
+                                      exchange=None if exchange.wire_fault() else exchange)
                      for at, exchange in enumerate(reported))
 
     @staticmethod
@@ -1429,6 +1436,14 @@ class LoopApplier:
                 state = STATE_ENFORCED_UNVERIFIED
                 notes.append("Drost Adversarial returned shield_held and the finding's own exploit was denied, but Sentry's own "
                              "verification of the action failed: its probes did not see the patch take effect.")
+                for item in enforced:
+                    others = sorted({other.spec.name for other in run.installed.values()
+                                     if other is not item and other.state == ENFORCED and other.policy_id in item.verification_answered_by})
+                    if others and (item.sentry_verification == "failed" or item.action_state == "verification_failed"):
+                        notes.append(f"Sentry's probes for `{item.spec.name}` were answered by the policy of {', '.join('`' + name + '`' for name in others)}, "
+                                     "another patch of this run that denies the same requests and that the gateway tries first. That says nothing "
+                                     f"against `{item.spec.name}`: this Sentry judges a probe by the first policy that answers it. One that tells a "
+                                     "probe every policy that denies it (`Sentry-Probe-Denied-By`) verifies each patch for itself.")
             elif residuals or live.earlier_bypasses_still_open:
                 state = STATE_ENFORCED_UNVERIFIED
                 notes.append("Drost Adversarial returned shield_held in the last round, but requests that got past in an earlier round "

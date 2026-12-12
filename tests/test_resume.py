@@ -12,10 +12,11 @@ from pathlib import Path
 import pytest
 
 from drost_loop.applier import LoopApplier
+from drost_loop.contracts import HTTPExchange
 from drost_loop.team.project import Grounding, Limits
 
 from .helpers import Program, StandIn, shop_bundle
-from .test_engagement import SORT_SHAPE, SORT_SIGNATURE, UPLOAD_COST, UPLOAD_DETECT, UPLOAD_LITERAL, defence, run_engagement
+from .test_engagement import SORT_SHAPE, SORT_SIGNATURE, UPLOAD_COST, UPLOAD_DETECT, UPLOAD_FIELD, UPLOAD_LITERAL, defence, run_engagement
 from .test_engagement_outcomes import ONE_READER, only, small_team, verdict
 
 BOTH = ["F-001", "F-002"]
@@ -300,6 +301,76 @@ def test_the_operator_accepts_a_cost_and_the_patch_is_enforced(tmp_path: Path, s
         # The simulated patch gave way to the enforced one, and the attack is denied on the wire.
         assert standin.action(waiting.receipts["F-003"].action_id)["state"] == "revoked" and ("POST", "/api/upload", 403) in standin.requests
         assert [rule["rule_name"] for rule in standin.rules] == ["loop.sqli_upload_description"]
+
+
+def test_a_second_route_patch_that_waited_for_the_operator_is_still_said_to_be_untested_once_it_is_enforced(
+        tmp_path: Path, sentry_match_bin: str) -> None:
+    """A patch that stands as another's rule on a second route denies a request the operator
+    gave as legitimate, and says so: it waits. When the operator accepts, the defences are read
+    back from the checkpoint and the patch is installed anew. What made it acceptable was decided
+    with the set, and is decided again: its receipt still says it was never tested where it stands."""
+    api = {"openapi": "3.1.0", "paths": {"/api/upload/{upload_id}": {"patch": {"requestBody": {"content": {"application/json": {"schema": {
+        "properties": {"description": {"type": "string"}}}}}}}}}}
+    rule = UPLOAD_FIELD["body"]["form"][0]
+    on_edit = {"methods": ["PATCH"], "route": {"path": {"op": "prefix", "value": "/api/upload/"}},
+               "body": {"representation": "payload_bytes.v1", "max_inspect_bytes": 65536, "on_indeterminate": "deny",
+                        "json": [{"path": rule["name"], **{key: value for key, value in rule.items() if key != "name"}}]}}
+    files = {"defenses/sqli_upload_description.json": defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description",
+                                                              UPLOAD_DETECT, UPLOAD_FIELD),
+             "defenses/sqli_upload_edit.json": defence("sqli_upload_edit", "G-001", ["F-003"], "loop.sqli_upload_edit", UPLOAD_DETECT, on_edit, costs=[
+                 {"denies": "an edit whose description names pg_sleep", "reason": "the text is what the attack is told by", "samples": ["operator:0"]}])}
+    theirs = (HTTPExchange(method="PATCH", path="/api/upload/7", content_type="application/json",
+                           body='{"description": "How we tuned pg_sleep in the test rig."}'),)
+    untested = ("`sqli_upload_edit` matches no request of F-003's proof. It is installed for F-003 because it carries exactly the conditions of "
+                "`sqli_upload_description`, which stops F-003's proof, on description, and PATCH /api/upload/ is known to take it. It has not "
+                "been tested against an attack on its own route.")
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-003")
+        waiting = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=small_team(("F-003",), files), shape=ONE_READER,
+                                 verifier=held(standin), api_schema=api, operator_benign=theirs)
+        assert waiting.checkpoint["installed"]["sqli_upload_edit"]["awaiting_operator"] is True and len(standin.enforced()) == 1
+        assert untested in waiting.receipts["F-003"].notes
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=waiting.run_id, accept=("sqli_upload_edit",), programs=nobody,
+                             shape=ONE_READER, verifier=held(standin), api_schema=api, operator_benign=theirs)
+        receipt = run.receipts["F-003"]
+        assert sorted(action["request"]["deny"]["methods"][0] for action in standin.enforced()) == ["PATCH", "POST"]
+    assert receipt.final_state == "enforced_verified" and receipt.costs_accepted is True, receipt.notes
+    assert [(item["name"], item["state"]) for item in receipt.defenses] == [("sqli_upload_description", "enforced"), ("sqli_upload_edit", "enforced")]
+    assert untested in receipt.notes
+
+
+def test_a_resumed_run_still_holds_what_was_reported_as_legitimate_use(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The red team reports a request of legitimate use that the shield denied. From then on it
+    stands against every revision. The run is stopped before it revises: taken up again, it holds
+    the request as it did, from what the verdict recorded."""
+    reported = HTTPExchange(method="GET", path="/api/items", raw_query="sort=created_at")
+    typed = HTTPExchange(method="POST", path="/api/upload", content_type="application/json", body="a JSON object with a long bio field")
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE}, revised={"defenses/sqli_items_sort.json": SHAPED})
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+
+        def first(proof, round_, _spec):
+            if proof.finding_id == "F-001":
+                return dataclasses.replace(verdict(proof, round_, "shield_bypassed", standin.url), legitimate_requests_denied=(reported, typed))
+            raise Killed
+
+        with pytest.raises(Killed):
+            run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=first)
+        was = checkpoint(tmp_path)
+        denials = was["validations"]["F-001"][0]["legitimate_denials"]
+        # The request that was on the wire is kept whole. The one somebody typed out is kept as what it was called.
+        assert [(item["request"], item["unusable"], "exchange" in item) for item in denials] == [
+            ("GET /api/items", "", True), ("POST /api/upload", "a JSON body that does not parse", False)]
+        assert HTTPExchange.from_dict(denials[0]["exchange"]) == reported
+
+        def revising(name: str, seen: dict) -> Program:
+            return nobody(name, seen) if name.startswith("reader-") else team(name, seen)
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=was["run_id"], programs=revising, shape=ONE_READER, verifier=held(standin))
+    assert {finding: receipt.final_state for finding, receipt in run.receipts.items()} == {"F-001": "enforced_verified", "F-002": "enforced_verified"}
+    # Each finding's own control, and the request the red team reported: the revision was held to all three.
+    assert run.summary["legitimate_use_tested"]["requests"] == 3
 
 
 def test_a_finished_runs_patches_can_be_renewed(tmp_path: Path, sentry_match_bin: str) -> None:

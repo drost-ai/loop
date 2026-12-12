@@ -208,6 +208,14 @@ def test_a_request_that_was_typed_out_and_not_recorded_is_told_from_one_that_was
     assert sent("text/plain", "anything at all") == "" and sent("application/json") == ""
     # Exact bytes are taken as they are, whatever the readable rendering beside them says.
     assert sent("multipart/form-data; boundary=XB", "a rendering", body_base64="LS1YQi0tDQo=") == ""
+    # The content type that is sent is the header's, where the request has one: a record may give the media type
+    # alone beside it, and the boundary is in the header.
+    parts = '--XB\r\nContent-Disposition: form-data; name="note"\r\n\r\nhi\r\n--XB--\r\n'
+    recorded = HTTPExchange(method="POST", path="/api/upload", content_type="multipart/form-data",
+                            headers={"content-type": "multipart/form-data; boundary=XB"}, body=parts)
+    assert recorded.sent_content_type() == "multipart/form-data; boundary=XB" == recorded.wire_headers()["content-type"] and recorded.wire_fault() == ""
+    assert sent("application/json", parts, headers={"Content-Type": "multipart/form-data; boundary=XB"}) == ""
+    assert sent("multipart/form-data; boundary=XB", parts, headers={"Content-Type": "application/json"}) == "a JSON body that does not parse"
     # What somebody writes in place of a body.
     assert sent("multipart/form-data", "multipart/form-data with fields file and note") == "a multipart body whose content type names no boundary"
     assert sent("multipart/form-data; boundary=XB", "multipart/form-data with fields file and note. Exact wire bytes were not retained.") == \

@@ -318,14 +318,20 @@ class Project:
             out.setdefault(key, set()).update(str(kind).split(";")[0].strip().lower() for kind in kinds or [])
         return out
 
-    def route_fields(self) -> dict[tuple[str, str], set[str]]:
-        """The fields each route is known to take, by method and path as its source writes it: from
-        the operator's API description and from what the red team says of the application's routes."""
-        out = variants.schema_fields(self.api_schema)
+    def operations(self) -> dict[tuple[str, str], variants.Operation]:
+        """What is known of the application's routes, by method and path: from the operator's API
+        description, and from what the red team says of the routes (`attack_surface`: a field is a
+        name, or `{"name", "in"}` where it is known how the field travels)."""
+        out = variants.schema_operations(self.api_schema)
         for route in self.bundle.attack_surface:
-            names = [item.get("name") if isinstance(item, dict) else item for item in route.get("fields") or []] if isinstance(route.get("fields"), list) else []
-            if route.get("method") and str(route.get("path") or "").startswith("/"):
-                out.setdefault((str(route["method"]).upper(), str(route["path"])), set()).update(str(name) for name in names if name)
+            if not route.get("method") or not str(route.get("path") or "").startswith("/"):
+                continue
+            operation = out.setdefault((str(route["method"]).upper(), variants.template(str(route["path"]))), variants.Operation())
+            operation.bodies |= {variants.encoding(kind) for kind in (route.get("content_types") if isinstance(route.get("content_types"), list) else [])}
+            for item in (route.get("fields") if isinstance(route.get("fields"), list) else []):
+                name, where = (item.get("name"), item.get("in")) if isinstance(item, dict) else (item, None)
+                if name:
+                    operation.fields.setdefault(str(name), set()).update({where} if where in ("query", "json", "form", "multipart") else ())
         return out
 
     def _folder(self, relative: str, *, shared: bool) -> None:
@@ -356,7 +362,7 @@ class Project:
         limits = self.grounding.limits
         return trial.context(self.bundle, None, inspect_limit=limits.inspect_limit(), max_conditions=limits.max_predicate_conditions,
                              bypasses=self.bypasses, operator_benign=self.operator_benign, route_content_types=self.route_content_types(),
-                             route_fields=self.route_fields())
+                             operations=self.operations())
 
     def learn(self, item: FindingValidation) -> int:
         """Take in a verdict. A sequence that got past is from now on one every defence of its

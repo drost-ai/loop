@@ -19,7 +19,7 @@ from __future__ import annotations
 import base64
 import re
 import urllib.parse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from email.message import Message
 from typing import Any
 
@@ -34,10 +34,7 @@ _ID = re.compile(r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{
 
 def content_type(exchange: HTTPExchange) -> str:
     """The request's Content-Type as it is sent."""
-    for name, value in exchange.headers.items():
-        if name.lower() == "content-type":
-            return value
-    return exchange.content_type
+    return exchange.sent_content_type()
 
 
 def media_type(exchange: HTTPExchange) -> tuple[str, dict[str, str]]:
@@ -63,10 +60,40 @@ def with_body(exchange: HTTPExchange, body: bytes, ctype: str | None = None) -> 
     return replace(exchange, headers=headers, content_type=own, body="", body_base64=base64.b64encode(body).decode("ascii"))
 
 
-def schema_fields(api_schema: Any) -> dict[tuple[str, str], set[str]]:
-    """The fields each operation of an OpenAPI description takes: its query parameters and the
-    top-level properties of its request bodies, by method and path as the description writes it."""
-    out: dict[tuple[str, str], set[str]] = {}
+@dataclass
+class Operation:
+    """What is known of one route of the application, as method and path: the fields it takes and
+    where each travels, and the kinds of body it takes at all."""
+
+    # Each field's name, and where the route takes it: "query", or a body as "json", "form" or
+    # "multipart" (another kind of body by its media type). Empty where the source does not say.
+    fields: dict[str, set[str]] = field(default_factory=dict)
+    bodies: set[str] = field(default_factory=set)  # the kinds of body the route takes, named the same way
+
+
+def encoding(media_type: str) -> str:
+    """A media type as a body clause's group reads it: "json", "form" or "multipart". Any other, as it is written."""
+    kind = str(media_type).split(";")[0].strip().lower()
+    if kind == "application/json" or kind.endswith("+json"):
+        return "json"
+    return {FORM: "form", "multipart/form-data": "multipart"}.get(kind, kind)
+
+
+def template(path: str) -> str:
+    """A route's path with every segment that stands for one object written `{id}`, however its
+    source writes it: `{photo_id}`, `:id`, `<id>`, or an id itself."""
+    def one(segment: str) -> str:
+        named = (segment.startswith("{") and segment.endswith("}")) or segment.startswith(":") or (segment.startswith("<") and segment.endswith(">"))
+        return "{id}" if named or _ID.match(segment) else segment
+
+    return "/".join(one(segment) for segment in str(path).split("?", 1)[0].split("/"))
+
+
+def schema_operations(api_schema: Any) -> dict[tuple[str, str], Operation]:
+    """The operations of an OpenAPI description, by method and path (`template`): for each, its
+    query parameters and the top-level properties of its request bodies, with the encoding each
+    body is in."""
+    out: dict[tuple[str, str], Operation] = {}
     if not isinstance(api_schema, dict):
         return out
 
@@ -88,25 +115,35 @@ def schema_fields(api_schema: Any) -> dict[tuple[str, str], set[str]]:
     for path, item in (paths.items() if isinstance(paths, dict) else ()):
         if not isinstance(item, dict) or not str(path).startswith("/"):
             continue
-        for method, operation in item.items():
-            if str(method).lower() not in ("get", "put", "post", "delete", "patch") or not isinstance(operation, dict):
+        for method, described in item.items():
+            if str(method).lower() not in ("get", "put", "post", "delete", "patch") or not isinstance(described, dict):
                 continue
-            names = {str(param.get("name")) for param in [*(item.get("parameters") or []), *(operation.get("parameters") or [])]
-                     if isinstance(param, dict) and param.get("in") == "query" and param.get("name")}
-            for media in ((operation.get("requestBody") or {}).get("content") or {}).values():
-                names |= properties(media.get("schema") if isinstance(media, dict) else None)
-            out.setdefault((str(method).upper(), str(path)), set()).update(names)
+            operation = out.setdefault((str(method).upper(), template(str(path))), Operation())
+            for param in [*(item.get("parameters") or []), *(described.get("parameters") or [])]:
+                if isinstance(param, dict) and param.get("in") == "query" and param.get("name"):
+                    operation.fields.setdefault(str(param["name"]), set()).add("query")
+            content = (described.get("requestBody") or {}).get("content") if isinstance(described.get("requestBody"), dict) else None
+            for media, body in (content.items() if isinstance(content, dict) else ()):
+                operation.bodies.add(encoding(media))
+                for name in properties(body.get("schema") if isinstance(body, dict) else None):
+                    operation.fields.setdefault(name, set()).add(encoding(media))
     return out
 
 
-def route_holds(template: str, op: str, value: str) -> bool:
-    """Whether a route as an API description writes it (`/photos/{id}`) is one a predicate's route
-    clause names: the same path for `exact`, a path under it for `prefix`. A `{name}` segment of
-    the description stands for any segment."""
-    wanted, have = template.split("?", 1)[0].split("/"), (value if op == "exact" else value.rstrip("/")).split("/")
-    if len(wanted) != len(have) if op == "exact" else len(wanted) <= len(have):  # a prefix names what lies under it, not the path itself
-        return False
-    return all(a == b or (a.startswith("{") and a.endswith("}")) for a, b in zip(wanted, have, strict=False))
+def route_lead(route: str) -> str:
+    """A route's path up to its first `{id}`: the narrowest prefix that names every path of it."""
+    return route[:route.index("{")] if "{" in route else route
+
+
+def route_covers(route: str, op: str, value: str) -> bool:
+    """Whether a predicate's route clause can match a request to this route (`template`). `exact`:
+    the path is one of the route's. `prefix`: some path of the route begins with it, as Sentry
+    compares a prefix, character by character."""
+    if op == "exact":
+        wanted, have = route.split("/"), value.split("/")
+        return len(wanted) == len(have) and all(a == b or a == "{id}" for a, b in zip(wanted, have, strict=True))
+    lead = route_lead(route)
+    return lead.startswith(value) or ("{" in route and value.startswith(lead))
 
 
 def route_key(exchange: HTTPExchange) -> tuple[str, str]:

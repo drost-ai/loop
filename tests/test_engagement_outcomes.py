@@ -447,6 +447,31 @@ def test_the_rule_of_a_proven_patch_is_installed_on_a_second_route_that_takes_th
     assert "project/grounding/api_schema.json" in run.programs["E1"].prompts[0] or (run.case / "project" / "grounding" / "api_schema.json").exists()
 
 
+def test_a_sentry_that_judges_a_probe_by_the_first_policy_says_so_of_two_patches_that_deny_the_same_request(
+        tmp_path: Path, sentry_match_bin: str) -> None:
+    """Before Sentry told a probe every policy that denies it, the patch the gateway reached second
+    failed Sentry's own verification, though it did what it should. Loop does not overrule Sentry:
+    the finding is not verified. It says what Sentry's record shows, so that nobody goes looking
+    for a fault in the patch."""
+    both = ["F-001", "F-002"]
+    shaped = defence("sqli_items_sort", "G-001", both, "loop.sqli_items_sort", SORT_SHAPE, SORT_SHAPE)
+    quote = defence("sqli_items_sort_quote", "G-001", both, "loop.sqli_items_sort_quote", SORT_SHAPE,
+                    {**SORT_SHAPE, "query": [{"name": "sort", "op": "contains", "value": "'"}]})
+    with StandIn(sentry_match_bin) as standin:
+        standin.first_policy_answers = True
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
+                             programs=small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": shaped, "defenses/sqli_items_sort_quote.json": quote}),
+                             verifier=lambda proof, round_, _spec: verdict(proof, round_, "shield_held", standin.url))
+    for finding in both:
+        receipt = run.receipts[finding]
+        assert receipt.final_state == "enforced_unverified" and [item.verdict for item in receipt.validations] == ["shield_held"]
+        assert "Sentry's own verification of the action failed" in receipt.notes
+        assert ("Sentry's probes for `sqli_items_sort_quote` were answered by the policy of `sqli_items_sort`, another patch of this run that "
+                "denies the same requests and that the gateway tries first. That says nothing against `sqli_items_sort_quote`") in receipt.notes
+        assert "(`Sentry-Probe-Denied-By`) verifies each patch for itself" in receipt.notes
+
+
 def test_a_denial_of_legitimate_use_belongs_to_the_patch_that_denies_it(tmp_path: Path, sentry_match_bin: str) -> None:
     """The red team reports what it saw denied while it attacked one finding. Every patch of the
     run is in force then. The denial is about the patch that denies the request, whichever finding

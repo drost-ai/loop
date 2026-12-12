@@ -34,7 +34,7 @@ from tess_core import SessionOptions, ToolDefinition, start_runtime
 from .contracts import DefenseSpec, FindingsBundle, FindingValidation, HTTPExchange, ValidationReport
 from .matcher import Matcher, same_matcher
 from .sentry_client import SentryClient
-from .team.checks import DefenseCheck, OutputCheck, defense_id, judge, left_open
+from .team.checks import DefenseCheck, OutputCheck, admit, defense_id, judge, left_open
 from .team.pipeline import Shape, Team
 from .team.project import Grounding, Project
 from .trace import EngagementTrace
@@ -175,9 +175,21 @@ class EngagementSynthesis:
         await judge(check, self.team.context())
         return Accepted(spec=spec, check=check, text=text)
 
+    async def rebuild_set(self, items: dict[str, dict[str, Any]]) -> dict[str, Accepted]:
+        """The defences of a checkpoint, each from its file's text and revision, judged again as
+        the set they were accepted as: what a defence owes to another of the set (a patch that
+        stands as another's rule on a second route) is said of it again."""
+        rebuilt = {name: await self.rebuild_accepted(name, item["text"], item["revision"]) for name, item in items.items()}
+        admit([accepted.check for accepted in rebuilt.values()], self.team.context())
+        return rebuilt
+
     def learn(self, item: FindingValidation) -> None:
-        """Take in a verdict: a sequence that got past is from now on one every defence of its finding is held to."""
+        """Take in a verdict. A sequence that got past is from now on one every defence of its
+        finding is held to, and a request of legitimate use that a patch was seen to deny is one
+        no patch may deny without saying so. A run that is resumed learns both again from what it
+        recorded."""
         self.project.learn(item)
+        self.legitimate(tuple(denial.exchange for denial in item.legitimate_denials if denial.exchange is not None and not denial.unusable))
 
     def legitimate(self, exchanges: tuple[HTTPExchange, ...]) -> None:
         """Requests of legitimate use that a shield was seen to deny: from now on no patch may deny them."""

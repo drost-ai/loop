@@ -228,7 +228,7 @@ async def check_output(
     allow_site_wide: bool = False,
     operator_benign: list[HTTPExchange] | None = None,
     route_content_types: dict[tuple[str, str], set[str]] | None = None,
-    route_fields: dict[tuple[str, str], set[str]] | None = None,
+    operations: dict[tuple[str, str], variants.Operation] | None = None,
 ) -> OutputCheck:
     """Check the output folder as it stands. `bypasses` are, for each finding, the request
     sequences that got past its defences in earlier rounds: the set must stop those too."""
@@ -237,7 +237,7 @@ async def check_output(
     folder = f"{places.output}/defenses"
     ctx = context(bundle, matcher, inspect_limit=limits.inspect_limit(), max_conditions=limits.max_predicate_conditions, bypasses=bypasses,
                   operator_benign=operator_benign, route_content_types=route_content_types, allow_site_wide=allow_site_wide,
-                  route_fields=route_fields)
+                  operations=operations)
 
     listed = await bench.exec(f"ls -1A {folder} 2>/dev/null | head -n {MAX_DEFENSES * 4}", timeout=60)
     entries = [line for line in str(listed.get("output") or "").splitlines() if line.strip()]
@@ -413,57 +413,141 @@ async def judge(check: DefenseCheck, ctx: Context) -> None:
             benign_controls=len(ctx.benign) if spec.virtual_patch is not None else 0, benign_controls_matched=matched_benign)
 
 
-def _does_nothing(check: DefenseCheck, finding: str, ctx: Context) -> str:
+def _does_nothing(check: DefenseCheck, finding: str, ctx: Context, here: str = "") -> str:
     proof = ctx.sequences[finding][0]
     which = "virtual_patch.predicate" if check.spec.virtual_patch is not None else "detection_rule.predicate"
     return (f"{which} matches no request of {finding}'s exploit sequence, nor of any sequence that got past its "
             f"defences: this defence does nothing for {finding} ({check.answered([proof.label(at) for at in proof.scored])}). "
-            "List in `findings` only what it acts on. A patch for another route that takes the same field is accepted where it "
-            "carries exactly the conditions of a patch of this finding that does stop its proof, and the API description or the "
-            "red team's account of the routes shows that route takes the field.")
+            "List in `findings` only what it acts on. " + (here or
+            "A patch for another route that takes the same field is accepted where it carries exactly the conditions of a patch "
+            "of this finding that does stop its proof, fails closed, and names one route that the API description or the red "
+            "team's account of the routes shows takes the field."))
 
 
-def _field_conditions(predicate: dict[str, Any]) -> frozenset[tuple[str, str, str, bool]] | None:
-    """A predicate's conditions on named fields, wherever the field travels (the query, a part, a form
-    field, a JSON field), as (name, operator, value, case-insensitive). None when the predicate
-    also judges something that is not a named field, so that it cannot be called the same rule as
+_PLACES = ("query", "form", "multipart", "json")
+
+
+def _field_rule(predicate: dict[str, Any]) -> tuple[frozenset[tuple[str, str]], frozenset[str]] | None:
+    """A predicate's rule on named fields: its conditions, each as the field's name and everything
+    else the condition says, and the places it looks for the fields (the query; a form, multipart
+    or JSON body). None when the predicate is not one rule on fields: it also judges a header, the
+    source, a literal or a pattern, or a part's file name or type, or it asks one thing of a field
+    in one place and another in another. Such a predicate cannot be called the same rule as
     another by its fields alone."""
     body = predicate.get("body") or {}
     if predicate.get("headers") or predicate.get("source") or body.get("literals") or body.get("pattern"):
         return None
-    out = set()
-    for item in [*(predicate.get("query") or []), *(body.get("form") or []), *(body.get("multipart") or []), *(body.get("json") or [])]:
-        if (item.get("field") or "value") != "value":
-            return None  # a condition on a part's file name or type is not a condition on a field's value
-        out.add((str(item.get("name") or item.get("path") or ""), str(item.get("op") or ""), str(item.get("value") or ""), bool(item.get("ascii_case_insensitive"))))
-    return frozenset(out) if out else None
+    rule: set[tuple[str, str]] | None = None
+    places: set[str] = set()
+    for place in _PLACES:
+        conditions = set()
+        for item in (predicate.get("query") if place == "query" else body.get(place)) or []:
+            rest = {key: value for key, value in item.items()
+                    if key not in ("name", "path") and value not in (None, False, "") and (key, value) != ("field", "value")}
+            if "field" in rest:
+                return None  # a condition on a part's file name or type is not a condition on a field's value
+            conditions.add((str(item.get("name") or item.get("path") or ""), json.dumps(rest, sort_keys=True)))
+        if not conditions:
+            continue
+        if rule is not None and conditions != rule:
+            return None
+        rule = conditions
+        places.add(place)
+    return (frozenset(rule), frozenset(places)) if rule else None
 
 
-def _same_rule_elsewhere(check: DefenseCheck, finding: str, out: OutputCheck, ctx: Context) -> str:
-    """Why a patch that matches no request of a finding may still be installed for it, "" if it may
-    not. A flaw is often reached by more than one route: the field a proof wrote through one
-    request is written by another too. The proof shows one. A patch for the other cannot be shown
-    to stop an attack that was never sent, so it is admitted only on what can be shown: that it is,
-    condition for condition, a patch of this finding that does stop the proof, and that its route
-    is known to take the field."""
+def _second_route_fault(patch: dict[str, Any], names: list[str], places: frozenset[str], ctx: Context) -> str:
+    """Why a patch that carries a proven patch's rule may not stand on its own route untested, ""
+    if it may. No attack was ever sent to that route, so nothing the check does to a proven patch
+    is done to this one: its exploit is not padded past the inspection limit, nor sent in another
+    encoding, and no legitimate request of the route may be known. What those trials would have
+    forced is asked of it outright: that it fails closed, and that it touches nothing but routes
+    known to take the field, in the encodings they take."""
+    path = (patch.get("route") or {}).get("path") or {}
+    op, value = str(path.get("op") or ""), str(path.get("value") or "")
+    methods = [str(method).upper() for method in patch.get("methods") or []]
+    fields = ", ".join(names)
+    in_body = places - {"query"}
+    if in_body and ((patch.get("body") or {}).get("on_indeterminate") or "deny") != "deny":
+        return ("its body clause lets a request it cannot decide pass (`on_indeterminate`). A body past the inspection limit, in another "
+                "encoding or malformed would go through, and no attack was sent to this route to show otherwise: it must be `deny`")
+    if not methods:
+        return f"it names no method. Name the methods that are known to take {fields} on this route"
+    covered = {key: operation for key, operation in ctx.operations.items() if key[0] in methods and variants.route_covers(key[1], op, value)}
+    for method in methods:
+        if not any(key[0] == method for key in covered):
+            return (f"nothing known of the application's routes (`grounding/api_schema.json`, `attack_surface.json`) says that "
+                    f"{method} {value} takes {fields}")
+    for (method, route), operation in sorted(covered.items()):
+        if lacking := [name for name in names if name not in operation.fields]:
+            return (f"its route clause also covers {method} {route}, which is not known to take {', '.join(lacking)}. An untested patch "
+                    "may touch only routes known to take the field")
+    routes = sorted({route for _method, route in covered})
+    if op == "exact" and any("{" in route for route in routes):
+        return (f"an exact path names one object of {routes[0]}, and leaves the others open: name the route by the prefix "
+                f"`{variants.route_lead(routes[0])}`")
+    if op != "exact" and not any("{" in route and variants.route_lead(route) == value for route in routes):
+        narrow = routes[0]
+        return (f"its route clause is wider than the route: name {narrow} " + (f"by the prefix `{variants.route_lead(narrow)}`" if "{" in narrow
+                else f"exactly (`{narrow}`)"))
+    for (method, route), operation in sorted(covered.items()):
+        for name in names:
+            if missing := sorted(operation.fields[name] - places):
+                return (f"{method} {route} takes {name} in {' and '.join(_PLACE_WORDS.get(place, place) for place in missing)}, "
+                        "where the patch has no condition on it")
+        if in_body and (unread := sorted(operation.bodies - places)):
+            return (f"{method} {route} also takes {' and '.join(_BODY_WORDS.get(kind, kind) for kind in unread)} bodies, which the patch's "
+                    "body clause has no group for: it would deny every one of them")
+    return ""
+
+
+_PLACE_WORDS = {"query": "the query", "json": "a JSON body", "form": "a form body", "multipart": "a multipart body"}
+_BODY_WORDS = {"json": "JSON", "form": "form", "multipart": "multipart"}
+
+
+def _same_rule_elsewhere(check: DefenseCheck, finding: str, defenses: list[DefenseCheck], ctx: Context) -> tuple[str, str]:
+    """Why a patch that matches no request of a finding may still be installed for it, or, where it
+    carries a proven patch's rule and may not, why not: one of the two is "".
+
+    A flaw is often reached by more than one route: the field a proof wrote through one request is
+    written by another too. The proof shows one. A patch for the other cannot be shown to stop an
+    attack that was never sent, so it is admitted only on what can be shown: that it is, condition
+    for condition, a patch of this finding that does stop the proof, and that it is fit to stand
+    untested where it stands (`_second_route_fault`)."""
     patch = check.spec.virtual_patch.predicate
-    mine = _field_conditions(patch)
-    if not mine:
-        return ""
-    for other in out.defenses:
+    mine = _field_rule(patch)
+    if mine is None:
+        return "", ""
+    rule, places = mine
+    for other in defenses:
         if other is check or not other.ok or other.spec is None or other.spec.virtual_patch is None:
             continue
         if finding not in other.spec.finding_ids or finding in other.unproven:
             continue
         theirs = other.spec.virtual_patch.predicate
-        if _field_conditions(theirs) != mine or (theirs.get("route") == patch.get("route") and theirs.get("methods") == patch.get("methods")):
+        proven = _field_rule(theirs)
+        if proven is None or proven[0] != rule or (theirs.get("route") == patch.get("route") and theirs.get("methods") == patch.get("methods")):
             continue
-        names = sorted({name for name, _op, _value, _fold in mine})
-        if all(ctx.takes(patch, name) for name in names):
-            where = ((patch.get("route") or {}).get("path") or {}).get("value")
-            return (f"it carries exactly the conditions of `{other.name}`, which stops {finding}'s proof, on {', '.join(names)}, and "
-                    f"{' '.join(patch.get('methods') or ['every method'])} {where} is known to take {'them' if len(names) > 1 else 'it'}")
-    return ""
+        names = sorted({name for name, _rest in rule})
+        if fault := _second_route_fault(patch, names, places, ctx):
+            return "", (f"It carries the conditions of `{other.name}`, which stops {finding}'s proof, and cannot stand on them untested: "
+                        f"{fault}.")
+        where = ((patch.get("route") or {}).get("path") or {}).get("value")
+        return (f"it carries exactly the conditions of `{other.name}`, which stops {finding}'s proof, on {', '.join(names)}, and "
+                f"{' '.join(patch.get('methods') or [])} {where} is known to take {'them' if len(names) > 1 else 'it'}"), ""
+    return "", ""
+
+
+def admit(defenses: list[DefenseCheck], ctx: Context) -> None:
+    """Say of every patch that matches no request of a finding it lists whether it stands as another
+    defence's rule on a second route (`DefenseCheck.admitted`). For defences that were checked
+    as a set before and are read back: nothing is refused here."""
+    for check in defenses:
+        check.admitted = {}
+        for finding in (check.unproven if check.ok else ()):
+            why, _fault = _same_rule_elsewhere(check, finding, defenses, ctx)
+            if why:
+                check.admitted[finding] = why
 
 
 def cover(out: OutputCheck, ctx: Context) -> None:
@@ -480,11 +564,12 @@ def cover(out: OutputCheck, ctx: Context) -> None:
             for finding in check.unproven:
                 if not check.ok:
                     continue
-                if why := _same_rule_elsewhere(check, finding, out, ctx):
+                why, fault = _same_rule_elsewhere(check, finding, out.defenses, ctx)
+                if why:
                     check.admitted[finding] = why
                 else:
                     check.admitted.pop(finding, None)
-                    check.problems.append(_does_nothing(check, finding, ctx))
+                    check.problems.append(_does_nothing(check, finding, ctx, fault))
                     changed = True
         for finding in out.findings:
             covering = [check for check in out.defenses if check.ok and finding in check.spec.finding_ids]

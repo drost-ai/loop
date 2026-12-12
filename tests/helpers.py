@@ -152,6 +152,9 @@ class StandIn:
         # From this many actions on, Sentry admits no more (its rate limit).
         self.refuse_actions_from = refuse_actions_from
         self.verification = "verified"  # what Sentry's own probes say of an enforced action
+        # A Sentry that judges a probe by the first policy that answers it: an action enforced while another
+        # is in force has its probe answered by that one, and its verification fails.
+        self.first_policy_answers = False
         self.lifetime: int | None = None  # seconds an action lasts, when shorter than it asked for
         self.platform_matcher: str | None = None  # the body matcher it claims, when not the one it decides with
         self.ahead = {"seconds": 0}  # how far its clock is ahead, for a test in which time passes
@@ -321,6 +324,11 @@ class StandIn:
                       "policy_id": renewed["policy_id"] if renewed else f"po_{len(self.actions) + 1:026d}",
                       "policy_revision": renewed["policy_revision"] + 1 if renewed else 1,
                       "verification": {"state": self.verification if body["mode"] == "enforce" else "not_applicable"}}
+            first = next((other for other in self.actions if other["state"] in ACTIVE and other["mode"] == "enforce" and other is not renewed), None)
+            if self.first_policy_answers and body["mode"] == "enforce" and first is not None:
+                action["verification"] = {"state": "failed", "note": "probe results did not match the expected effect", "probes": [
+                    {"kind": "match", "expected": "deny", "status": 403, "policy_id": first["policy_id"], "passed": False,
+                     "sentry_decision": f"deny; policy={first['policy_id']}; revision={first['policy_revision']}"}]}
             if renewed is not None:  # one step: the old one is superseded as the new one is installed
                 renewed["state"], renewed["superseded_by"] = "superseded", action["action_id"]
                 self.events.append(("action.superseded", renewed["action_id"]))
