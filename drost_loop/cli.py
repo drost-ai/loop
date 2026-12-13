@@ -263,6 +263,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         operator_notes=_text_file(cfg.get("operator_notes_file"), "operator_notes_file"),
         operator_benign=_benign_samples(cfg.get("benign_samples_file")),
         api_schema=_json_file(cfg.get("api_schema_file"), "api_schema_file"),
+        check_previews_per_hour=int(cfg.get("check_previews_per_hour", 24)),
     )
     max_inspect = int(cfg.get("sentry_max_inspect_bytes", DEFAULT_MAX_INSPECT_BYTES))
     # Sentry's own matcher, run here and nowhere else. Without one that reads exact request bytes
@@ -291,6 +292,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         accept_availability_costs=bool(cfg.get("accept_availability_costs", False)),
         renew_margin_seconds=int(cfg.get("renew_margin_seconds", 600)),
         keep_alive_seconds=float(cfg.get("keep_alive_seconds", 60.0)),
+        preview_wait_seconds=float(cfg.get("preview_wait_seconds", 900.0)),
+        validation_retries=int(cfg.get("validation_retries", 1)),
     )
 
     # Load or obtain FindingsBundle (or load checkpoint when --resume is given)

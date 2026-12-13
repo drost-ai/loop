@@ -232,6 +232,13 @@ class HTTPExchange:
             return self.raw_query.lstrip("?")
         return urllib.parse.urlencode(self.query) if self.query else ""
 
+    def wire_identity(self) -> tuple[str, str, str, str, bytes]:
+        """What makes two records the same request to the application: the method, the path, the
+        query, the kind of body and the body's bytes. Two records of one request differ in
+        what a client adds on its own (an agent's name, a trace id), and in nothing here."""
+        return (self.method.upper(), self.path.split("?", 1)[0], self.wire_query(),
+                self.sent_content_type().split(";")[0].strip().lower(), self.body_bytes())
+
     def sent_content_type(self) -> str:
         """The Content-Type that goes on the wire: the header where the request has one, and
         `content_type` only where it has none (`wire_headers`)."""
@@ -880,20 +887,25 @@ class LegitimateDenial:
     request: str  # the method and path
     # The defences of this run whose enforced patch denies the request as it was recorded, each as `name@revision`.
     denied_by: tuple[str, ...] = field(default_factory=tuple)
-    # Why the request is not evidence, when it is not: it cannot have been on the wire as recorded.
+    # Why the request is not evidence of legitimate use that was denied, when it is not: it cannot
+    # have been on the wire as recorded, or it is a request of a finding's own proof, which a
+    # patch is there to deny.
     unusable: str = ""
+    # Of `denied_by`, the defences that said they deny this very request, at a cost the operator accepted.
+    accepted: tuple[str, ...] = field(default_factory=tuple)
     # The request itself, where it is evidence: from then on it stands for legitimate use, and a run
     # that is resumed must still hold it against every later revision.
     exchange: HTTPExchange | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"request": self.request, "denied_by": list(self.denied_by), "unusable": self.unusable,
+                **({"accepted": list(self.accepted)} if self.accepted else {}),
                 **({"exchange": self.exchange.to_dict()} if self.exchange is not None else {})}
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "LegitimateDenial":
         return cls(request=str(raw.get("request") or ""), denied_by=tuple(str(x) for x in (raw.get("denied_by") or [])),
-                   unusable=str(raw.get("unusable") or ""),
+                   unusable=str(raw.get("unusable") or ""), accepted=tuple(str(x) for x in (raw.get("accepted") or [])),
                    exchange=HTTPExchange.from_dict(raw["exchange"]) if isinstance(raw.get("exchange"), dict) else None)
 
 

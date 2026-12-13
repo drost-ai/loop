@@ -53,6 +53,7 @@ from typing import Any, Callable
 
 from . import AGENT_NAME, __version__
 from .adversarial_client import AdversarialLoopClient, verdict_wait_seconds
+from .previews import PreviewLimited, rate_limited
 from .checkpoint import COMPLETED, FAILED as RUN_FAILED, INTERRUPTED, RUNNING, InstalledSnapshot, RunCheckpoint
 from .contracts import (
     STATE_ABORTED,
@@ -132,6 +133,14 @@ class ApplierConfig:
     # While a run validates or revises, which can take longer than a patch lasts, the patches it
     # has enforced are looked at this often, and one that is about to expire is renewed.
     keep_alive_seconds: float = 60.0
+    # Sentry gives a target a limited number of previews of a body clause an hour, and a patch is
+    # installed under a preview. Where none is to be had, an installation waits this long for the
+    # hour to move on, asking again this often.
+    preview_wait_seconds: float = 900.0
+    preview_retry_seconds: float = 20.0
+    # How many times in a round a finding is attacked again when the attack came back with no
+    # answer at all: an error or a timeout on the red team's side, which is no verdict on a patch.
+    validation_retries: int = 1
 
     def __post_init__(self) -> None:
         if self.desired_mode not in ("enforce", "simulate"):
@@ -206,6 +215,8 @@ class Run:
     # One renewal at a time, and none while a validation asks Sentry what is in force: in the middle
     # of a renewal the old action is already superseded and the new one is not yet recorded.
     renewing: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The findings whose last attack came back with no answer at all, as against a verdict that could not be counted.
+    unanswered: set[str] = field(default_factory=set)
 
 
 def _on_these(action_ids: Iterable[str], enforced: Iterable[Installed]) -> bool:
@@ -427,6 +438,17 @@ class LoopApplier:
                 return other
         return None
 
+    def _gives_up(self, run: Run, have: Installed, want: Accepted | None) -> bool:
+        """Whether the wanted set would take a defence's patch off and put none in its place: a patch
+        that is in force, or one that waits for the operator. That is done where the patch is known
+        to deny legitimate use. Otherwise it is the team giving up, which once took every patch of a
+        finding off because Sentry had no preview to give that hour."""
+        if not have.action_id or not (have.state == ENFORCED or have.awaiting_operator):
+            return False
+        if want is not None and want.spec.virtual_patch is not None:
+            return False
+        return not self._overblocking(run, [have])
+
     def _costs_accepted(self, spec: DefenseSpec) -> bool:
         return not spec.availability_costs or self.cfg.accept_availability_costs or spec.name in self.run.accepted_costs
 
@@ -434,6 +456,22 @@ class LoopApplier:
         """Install every defence of the wanted set that is not installed as wanted, and take off
         what is no longer in the set. Returns the defences that went in now."""
         result, fresh = run.result, set()
+        for name, have in list(run.installed.items()):
+            want = result.defenses.get(name)
+            if not self._gives_up(run, have, want):
+                continue
+            # The team gave a patch up: its revision only detects, or the defence is gone from the set. A patch is
+            # taken off for what it costs, or because a better one takes its place. Not for what it fails to stop.
+            what = f"Revision {want.spec.revision} of `{name}` only detects" if want is not None else f"The team took `{name}` out of the set of defences"
+            stands = ("is in force and still stops what it stops" if have.state == ENFORCED
+                      else "waits for the operator, who may still accept it")
+            note = (f"{what}. Its patch was not taken off for that: it {stands}, and nothing shows that it denies legitimate use. To take off a "
+                    f"patch for what it does not stop is the operator's decision (`on_exhausted_bypass`, or revoking action {have.action_id} on Sentry).")
+            if note not in have.notes:
+                have.notes.append(note)
+            result.defenses[name] = have.accepted
+            result.changed.discard(name)
+            result.removed.discard(name)
         for name in self._order(result.defenses):
             want, have = result.defenses[name], run.installed.get(name)
             if have is not None and have.spec.revision == want.spec.revision and have.spec.behaviour_digest() == want.spec.behaviour_digest():
@@ -452,6 +490,33 @@ class LoopApplier:
             await self._release(run.installed.pop(name), "no longer in the set of defences")
         run.engagement.standing({name: inst.accepted for name, inst in run.installed.items()})
         return fresh
+
+    def _attackable(self, run: Run, findings: list[str]) -> list[str]:
+        """Of these findings, the ones to attack now. A finding is not attacked while a patch that
+        waits for the operator is the only one of its patches that stops some request of its proof,
+        or of a sequence that got past: the red team attacks a finding, not a patch, and gets past
+        where that patch is not yet in force. That is known without asking, and a verdict of
+        `shield_bypassed` for it would send the team to revise defences that have no fault. Where
+        what is enforced stops all that the waiting patch stops, the attack says something, and is made."""
+        def stops(inst: Installed, finding: str) -> set[str]:
+            check = inst.accepted.check
+            return {f"exploit:{at}" for at in check.matched.get(finding, [])} | {
+                label for label in check.stops if (found := _BYPASS_LABEL.match(label)) and found.group(2) == finding}
+
+        out = []
+        for finding in findings:
+            covering = [inst for inst in run.installed.values() if finding in inst.spec.finding_ids]
+            enforced = set().union(*(stops(inst, finding) for inst in covering if inst.state == ENFORCED))
+            waiting = [inst for inst in covering if inst.awaiting_operator and stops(inst, finding) - enforced]
+            if not waiting:
+                out.append(finding)
+                continue
+            for inst in waiting:
+                note = (f"{finding} is not attacked while this patch waits for the operator: it alone stops a request of the finding's "
+                        "proof, so until it is in force an attack gets past there, which says nothing of the patches that are in force.")
+                if note not in inst.notes:
+                    inst.notes.append(note)
+        return out
 
     def _counted(self, run: Run, finding: str) -> bool:
         """Whether this round already has a verdict on the finding that still stands: a bypass, or
@@ -481,34 +546,51 @@ class LoopApplier:
         run.pending = [finding for finding in self._enforced_findings(run.installed, set(run.installed))
                        if finding in wanted and not self._counted(run, finding)]
         while True:
+            run.pending = self._attackable(run, list(run.pending or []))
             if run.pending:
                 self._checkpoint(phase="validate")
                 async with self._kept_alive(run):
                     await self._validate(run, list(run.pending), run.round)
+                    # An attack that came back with no answer at all (the red team's own machinery timed out) is
+                    # asked for again, before the round is closed over a finding nobody looked at.
+                    for _again in range(max(0, cfg.validation_retries)):
+                        if not (unanswered := [finding for finding in run.pending if finding in run.unanswered]):
+                            break
+                        log.warning("validation round %d: no answer on %s; asked for again", run.round, ", ".join(unanswered))
+                        await self._validate(run, unanswered, run.round)
                 run.pending = []
                 self._checkpoint(phase="validate")
             latest = [items[-1] for items in run.validations.values() if items]
             report = ValidationReport(bundle.engagement_id, bundle.target_id, run.round, tuple(latest))
-            if not report.bypassed():
+            # A revision is called for by a way past, and by a patch that denies what the red team reports as
+            # legitimate use: the finding held, and it cannot be verified as it stands.
+            overblocked = self._overblocked(run)
+            if not report.bypassed() and not overblocked:
                 return
+            what = "; ".join(filter(None, [
+                "Drost Adversarial still gets past: " + ", ".join(report.bypassed()) if report.bypassed() else "",
+                "these patches deny requests reported as legitimate use: " + ", ".join(sorted(overblocked)) if overblocked else ""]))
             if run.round >= cfg.max_rounds:
-                run.notes.append(f"After {run.round} round(s) of validation Drost Adversarial still gets past: " + ", ".join(report.bypassed()) + ".")
+                run.notes.append(f"After {run.round} round(s) of validation {what}.")
                 return
-            log.warning("validation round %d: bypassed %s; the team revises", run.round, ", ".join(report.bypassed()))
+            log.warning("validation round %d: %s; the team revises", run.round, what)
             self._checkpoint(phase="revise")
             async with self._kept_alive(run):  # a revision can take longer than a patch lasts
-                run.result = await run.engagement.revise(report)
+                run.result = await run.engagement.revise(report, overblocked)
             run.synthesis_round = run.engagement.round
             run.notes += run.result.notes
             self._checkpoint(phase="install")
             if not run.result.changed and not run.result.removed:
-                run.notes.append(f"The revision after validation round {run.round} changed no defence of a bypassed finding.")
+                run.notes.append(f"The revision after validation round {run.round} changed no defence that the validation called to be revised.")
                 return
             await self._bring_up(run)
             run.round += 1
-            run.pending = self._enforced_findings(run.installed, went_in(run.result.changed))
+            # What the revision changed is attacked, and with it what an earlier round left without a verdict.
+            owed = {finding for finding, items in run.validations.items() if items and items[-1].verdict == VALIDATION_NOT_RUN}
+            run.pending = [finding for finding in self._enforced_findings(run.installed, set(run.installed))
+                           if finding in owed or finding in self._enforced_findings(run.installed, went_in(run.result.changed))]
             self._checkpoint(phase="validate")
-            if not run.pending:
+            if not self._attackable(run, list(run.pending)):
                 return
 
     # ------------------------------------------------------------------ checkpointing
@@ -715,8 +797,10 @@ class LoopApplier:
             await asyncio.sleep(cfg.policy_sync_wait_seconds)
             await self._check_on_the_wire(inst)
         except Exception as err:  # noqa: BLE001  one defence failing must not stop the others
-            log.exception("defence %s could not be installed", spec.name)
-            said = f"{err.status} {err.code}: {err.message}" if isinstance(err, SentryError) else f"{type(err).__name__}: {err}"
+            if not isinstance(err, PreviewLimited):
+                log.exception("defence %s could not be installed", spec.name)
+            said = f"{err.status} {err.code}: {err.message}" if isinstance(err, SentryError) else str(err) if isinstance(err, PreviewLimited) \
+                else f"{type(err).__name__}: {err}"
             inst.notes.append(f"Installation stopped: {said}")
             if not replaced:
                 if simulated_id and inst.action_id != simulated_id:
@@ -751,12 +835,26 @@ class LoopApplier:
                     inst.notes.append(f"Before this defence was installed, Sentry already blocked request {at} of {finding}'s exploit: "
                                       "that it is blocked now does not show that this defence blocks it.")
 
+    async def _fresh_preview(self, spec: DefenseSpec, wait_seconds: float = 0.0) -> dict[str, Any]:
+        """A preview of a defence's patch that an action can be created under now. Raises `SentryError`."""
+        engagement = self.run.engagement
+        if engagement is None:  # no engagement is open (`drost-loop renew`): Sentry is asked outright
+            return await asyncio.to_thread(self.sentry.preview_action,
+                                           {"type": "gateway.request_deny", "target": spec.target_id, "deny": spec.virtual_patch.predicate})
+        return await engagement.previews.fresh(spec.virtual_patch.predicate, wait_seconds=wait_seconds, every=self.cfg.preview_retry_seconds)
+
     async def _preview(self, spec: DefenseSpec, inst: Installed) -> dict[str, Any] | None:
-        """Sentry's impact preview. Returns it, or None when it refuses the patch."""
+        """Sentry's impact preview. Returns it, or None when it refuses the patch. Where Sentry has no
+        preview to give this hour, that is no refusal of the patch: it is waited for, and if it does
+        not come the installation stops, to be taken up again (`PreviewLimited`)."""
         try:
-            preview = await asyncio.to_thread(self.sentry.preview_action,
-                                              {"type": "gateway.request_deny", "target": spec.target_id, "deny": spec.virtual_patch.predicate})
+            preview = await self._fresh_preview(spec, self.cfg.preview_wait_seconds)
         except SentryError as err:
+            if rate_limited(err):
+                raise PreviewLimited(f"Sentry gave no preview of the patch in {int(self.cfg.preview_wait_seconds)} s: its hourly limit on previews "
+                                     f"of a body clause was reached ({err.message}). Nothing is wrong with the patch. Resume the run "
+                                     f"(`drost-loop run --resume {self.run_id}`) to install it, or raise the target's "
+                                     "`body_inspection.max_body_previews_per_hour`") from err
             inst.notes.append(f"Sentry's preview refused the patch ({err.code}): {err.message}")
             return None
         inst.preview_id, inst.preview_state = str(preview.get("preview_id") or ""), str(preview.get("state") or "")
@@ -1069,8 +1167,7 @@ class LoopApplier:
         revision of the same policy, in one step. Returns whether it was done."""
         spec = inst.spec
         try:
-            preview = await asyncio.to_thread(self.sentry.preview_action,
-                                              {"type": "gateway.request_deny", "target": spec.target_id, "deny": spec.virtual_patch.predicate})
+            preview = await self._fresh_preview(spec)
             action = await asyncio.to_thread(self._create_action, spec, str(preview.get("preview_id") or ""), inst.mode,
                                              f"r{spec.revision}-renew", inst.action_id)
             applied = await self._wait_applied(str(action["action_id"]))
@@ -1078,7 +1175,9 @@ class LoopApplier:
                 raise RuntimeError("the gateway did not acknowledge the renewed action")
         except Exception as err:  # noqa: BLE001  the patch stands as it was, and the receipt says when it ends
             said = f"{err.status} {err.code}: {err.message}" if isinstance(err, SentryError) else f"{type(err).__name__}: {err}"
-            inst.notes.append(f"The patch could not be renewed ({said}): it expires at {inst.expires_at}.")
+            note = f"The patch could not be renewed ({said}): it expires at {inst.expires_at}."
+            if note not in inst.notes:  # it is tried again for as long as the run keeps its patches alive
+                inst.notes.append(note)
             return False
         before = inst.action_id
         inst.action_id, inst.same_patch = str(action["action_id"]), (*inst.same_patch, before)
@@ -1148,9 +1247,14 @@ class LoopApplier:
             run.validations[item.finding_id] = [old for old in run.validations[item.finding_id] if old.round != round_] + [item]
             self._checkpoint(phase="validate")
 
-        # The longest Loop waits for a verdict, and a margin: a patch that would not last that long is renewed
-        # before the attack. One that still runs short is renewed while it is attacked (`_kept_alive`).
-        need = verdict_wait_seconds(self.cfg.bypass_max_duration_seconds) + self.cfg.renew_margin_seconds
+        # A patch that runs short while it is attacked is renewed under the attack (`_kept_alive`). So before an
+        # attack a patch is renewed only if it would not last until the run next looks at it. A renewal costs a
+        # preview, of which Sentry gives a limited number an hour: renewing every patch before every attack, as
+        # one must where nothing keeps them alive, spends them on patches that had most of their time left.
+        if self.cfg.keep_alive_seconds > 0:
+            need = max(self.cfg.renew_margin_seconds, 3 * self.cfg.keep_alive_seconds)
+        else:  # nothing renews it later: it must last the longest Loop waits for a verdict, and a margin
+            need = verdict_wait_seconds(self.cfg.bypass_max_duration_seconds) + self.cfg.renew_margin_seconds
 
         async def one(finding: str) -> None:
             # One at a time, as configured, and each verdict is recorded before the next attack begins:
@@ -1175,10 +1279,12 @@ class LoopApplier:
             if gone:
                 return none(f"The patch was not in force when the validation was to begin: {gone}.")
             began = {inst.spec.name: (inst.action_id, inst.spec.revision) for inst in covering}
+            run.unanswered.discard(finding)
             try:
                 verdict = await self._bypass_verdict(proof, round_, covering[0].spec)
             except Exception as err:  # noqa: BLE001  no verdict is its own outcome: never a pass
                 log.warning("validation of %s reached no verdict: %s", finding, err)
+                run.unanswered.add(finding)
                 return none(f"{type(err).__name__}: {err}")
             async with run.renewing:
                 _after, gone = await self._in_force(covering)
@@ -1220,12 +1326,20 @@ class LoopApplier:
 
         The red team sees a denial while it attacks one finding. Every patch of the run is in force
         at that moment, so the request is put to each of them: the patch that denies it is the one
-        the denial is about, whichever finding was being attacked. A request that cannot have been
-        on the wire as it is recorded (a description where the body should be) is evidence of
-        nothing, and is set aside."""
-        usable = [(at, exchange) for at, exchange in enumerate(reported) if not exchange.wire_fault()]
+        the denial is about, whichever finding was being attacked. Two kinds of request are
+        evidence of nothing, and are set aside. One that cannot have been on the wire as it is
+        recorded (a description where the body should be). And a request of a finding's own proof
+        that a patch of the run is there to stop: to deny it is what the patch is for, whatever
+        the request looks like to somebody who sends it without meaning harm.
+
+        A defence may have said that it denies a request, and the operator accepted that: such a
+        denial is recorded as accepted, and not held against the defence again."""
+        faults = [exchange.wire_fault() or self._own_proof(run, exchange) for exchange in reported]
+        usable = [(at, exchange) for at, exchange in enumerate(reported) if not faults[at]]
         denied_by: dict[int, list[str]] = {at: [] for at, _exchange in usable}
+        accepted: dict[int, list[str]] = {at: [] for at, _exchange in usable}
         samples = [exchange.sample(f"reported:{at}") for at, exchange in usable]
+        declared = {label: exchange.wire_identity() for label, exchange in run.engagement.project.trial().benign} if samples else {}
         for inst in run.installed.values():
             if inst.state != ENFORCED or not samples:
                 continue
@@ -1233,13 +1347,32 @@ class LoopApplier:
                 report = await self.synthesizer.matcher.evaluate(inst.spec.virtual_patch.predicate, samples, target=self.bundle.target_id)
             except Exception:  # noqa: BLE001  not knowing which patch denied it is said, not guessed
                 continue
-            if report.valid:
-                for result in report.results:
-                    if result.matched:
-                        denied_by[int(result.label.split(":")[1])].append(f"{inst.spec.name}@{inst.spec.revision}")
-        return tuple(LegitimateDenial(request=f"{exchange.method} {exchange.path}", denied_by=tuple(denied_by.get(at, ())), unusable=exchange.wire_fault(),
-                                      exchange=None if exchange.wire_fault() else exchange)
+            if not report.valid:
+                continue
+            costs = {declared[label] for label in inst.spec.cost_samples() if label in declared} if self._costs_accepted(inst.spec) else set()
+            for result in report.results:
+                if result.matched:
+                    at = int(result.label.split(":")[1])
+                    denied_by[at].append(f"{inst.spec.name}@{inst.spec.revision}")
+                    if reported[at].wire_identity() in costs:
+                        accepted[at].append(f"{inst.spec.name}@{inst.spec.revision}")
+        return tuple(LegitimateDenial(request=f"{exchange.method} {exchange.path}", denied_by=tuple(denied_by.get(at, ())), unusable=faults[at],
+                                      accepted=tuple(accepted.get(at, ())), exchange=None if faults[at] else exchange)
                      for at, exchange in enumerate(reported))
+
+    def _own_proof(self, run: Run, exchange: HTTPExchange) -> str:
+        """Why a request reported as legitimate use is no such thing: it is a request of a finding's
+        proof that an enforced patch of this run was accepted as stopping. "" when it is not one."""
+        same = exchange.wire_identity()
+        for inst in run.installed.values():
+            if inst.state != ENFORCED:
+                continue
+            for finding in inst.spec.finding_ids:
+                sequence = self.bundle.finding(finding).exploit_sequence
+                for at in inst.accepted.check.matched.get(finding, []):
+                    if at < len(sequence) and sequence[at].wire_identity() == same:
+                        return f"it is request {at} of {finding}'s own proof, which `{inst.spec.name}` is there to deny"
+        return ""
 
     @staticmethod
     def _denials_said(denials: tuple[LegitimateDenial, ...]) -> str:
@@ -1250,26 +1383,32 @@ class LoopApplier:
         out = [f"While it was attacked, the red team reported {len(denials)} request(s) of legitimate use as denied."]
         if mine:
             out.append("Denied by a patch of this run: " + "; ".join(
-                f"{item.request} by {', '.join('`' + name.split('@')[0] + '`' for name in item.denied_by)}" for item in mine[:6]) + ".")
+                f"{item.request} by {', '.join('`' + name.split('@')[0] + '`' + (' (a cost the operator accepted)' if name in item.accepted else '') for name in item.denied_by)}"
+                for item in mine[:6]) + ".")
         if unexplained:
             out.append("As recorded, no patch of this run denies: " + ", ".join(item.request for item in unexplained[:6]) + ".")
         if unusable:
-            out.append(f"{len(unusable)} could not have been on the wire as recorded and count for nothing: "
-                       + "; ".join(f"{item.request} ({item.unusable})" for item in unusable[:6]) + ".")
+            out.append("Set aside, as evidence of nothing: " + "; ".join(f"{item.request} ({item.unusable})" for item in unusable[:6]) + ".")
         return " ".join(out)
 
     def _overblocking(self, run: Run, enforced: list[Installed]) -> list[str]:
         """The requests reported as legitimate use that these enforced patches deny, as they stand
-        now: from the latest validation of every finding, since the report of a denial comes with
-        whichever finding was being attacked when it was seen."""
+        now, and that nobody accepted: from the latest validation of every finding, since the
+        report of a denial comes with whichever finding was being attacked when it was seen."""
         current = {f"{inst.spec.name}@{inst.spec.revision}" for inst in enforced}
         out = []
         for items in run.validations.values():
             for denial in (items[-1].legitimate_denials if items else ()):
-                if names := [name for name in denial.denied_by if name in current]:
+                if names := [name for name in denial.denied_by if name in current and name not in denial.accepted]:
                     out.append(f"{denial.request}, denied by {', '.join('`' + name.split('@')[0] + '`' for name in names)} "
                                f"(reported while {items[-1].finding_id} was attacked in round {items[-1].round})")
         return list(dict.fromkeys(out))
+
+    def _overblocked(self, run: Run) -> dict[str, list[str]]:
+        """The enforced defences whose patch denies requests reported as legitimate use, each with
+        those requests: what a revision is to change though nothing got past."""
+        found = {inst.spec.name: self._overblocking(run, [inst]) for inst in run.installed.values() if inst.state == ENFORCED}
+        return {name: [said.split(", denied by ")[0] for said in items] for name, items in found.items() if items}
 
     async def _proof_flaws(self, covering: list[Installed], finding: str, sequence: tuple[HTTPExchange, ...]) -> tuple[int, ...]:
         """Which requests of a winning sequence the installed patches deny, as the requests were

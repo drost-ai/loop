@@ -60,6 +60,7 @@ from ..contracts import (
     sha256_hex,
 )
 from ..matcher import Matcher, MatchReport, SampleResult
+from ..previews import PreviewLimited, rate_limited
 from ..sentry_client import SentryError
 from ..workbench import FileRefused, Workbench
 from .project import Limits, Places
@@ -616,8 +617,8 @@ def left_open(defenses: list[DefenseCheck], ctx: Context) -> tuple[dict[str, lis
 
     First: every request of a sequence that got past which none of their patches stops, and
     which could be the way past: it is not on a route a legitimate request of the bundle uses,
-    not a step of the proof that no patch was meant to stop, and not a plain read with no query
-    and no body. It may still carry nothing: it is named, not refused. Second: forms of an attack in an encoding nothing shows the route reads, which no
+    not a step of the proof that no patch was meant to stop, and not a plain read (no body, and
+    no query but the signature of a signed URL). It may still carry nothing: it is named, not refused. Second: forms of an attack in an encoding nothing shows the route reads, which no
     patch stops."""
     residuals: dict[str, list[str]] = {}
     cautions: dict[str, list[str]] = {}
@@ -642,7 +643,7 @@ def left_open(defenses: list[DefenseCheck], ctx: Context) -> tuple[dict[str, lis
                 label = sequence.label(at)
                 if any(label in check.stops for check in patches) or variants.route_key(exchange) in steps:
                     continue
-                if exchange.method in ("GET", "HEAD") and not exchange.wire_query() and not exchange.body_bytes():
+                if variants.plain_read(exchange):
                     continue  # a plain read: where the red team looked for the effect, not how it caused it
                 seen = ", and a detection rule matches it" if any(label in check.detects for check in covering) else ""
                 item = f"{brief(exchange)}, request {at} of bypass sequence {sequence.round}, is stopped by no patch{seen}."
@@ -656,7 +657,17 @@ async def previewed(check: DefenseCheck, preview: Preview) -> None:
     the target's real configuration, which the matcher only assumes."""
     try:
         answer = await preview(check.spec.virtual_patch.predicate)
+    except PreviewLimited as err:
+        # Sentry gives a target a limited number of previews an hour. That says nothing of this predicate, and
+        # changing the defence does not change it: least of all taking its patch away.
+        check.notes.append(f"There is no preview of virtual_patch.predicate from Sentry now: {err}. Nothing is wrong with the defence "
+                           "for that, and nothing in it need change: Sentry is asked again before the patch is installed.")
+        return
     except SentryError as err:
+        if rate_limited(err):
+            check.notes.append("Sentry gives no more previews this hour. Nothing is wrong with the defence for that, and nothing in it "
+                               "need change: Sentry is asked again before the patch is installed.")
+            return
         check.problems.append(f"Sentry refuses virtual_patch.predicate ({err.code}): {err.message}")
         return
     except Exception as err:  # noqa: BLE001  not asking is not a fault of the defence; installing asks again

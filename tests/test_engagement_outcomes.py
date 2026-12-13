@@ -270,6 +270,13 @@ def test_the_last_engineer_can_put_right_what_the_check_refuses(tmp_path: Path, 
                           repair={"defenses/sqli_upload_description.json": seeing},
                           verifier=lambda proof, round_, _spec, url: verdict(proof, round_, "shield_held", url))
     assert len(run.seen["sent_back"]) == 1 and run.receipts["F-003"].final_state == "enforced_verified"
+    # The engineer was taken up again in the session it had. What it did then is in the trace once: a session keeps
+    # its listeners when it is opened again, and the first turn's listener is not left on it to write every event twice.
+    trace = [json.loads(line) for path in (tmp_path / "state").rglob("*.jsonl") if "trace" in str(path) for line in path.read_text().splitlines()]
+    mine = [line for line in trace if line.get("agent") == "E1"]
+    assert [line["step"] for line in mine if line["step"] in ("agent.started", "turn_finished", "agent.ended")] == [
+        "agent.started", "turn_finished", "agent.ended", "agent.started", "turn_finished", "agent.ended"]
+    assert [line["text"] for line in mine if line["step"] == "said"] == ["Written.", "Done what could be done."]
     # The upload's own bytes came back 403 from the gateway, and the legitimate upload went through.
     assert ("POST", "/api/upload", 403) in standin.requests and standin.requests.count(("POST", "/api/upload", 200)) >= 2
 
@@ -501,7 +508,7 @@ def test_a_denial_of_legitimate_use_belongs_to_the_patch_that_denies_it(tmp_path
         ("POST /api/upload", ("sqli_upload_description@1",), ""), ("POST /api/upload", (), "a multipart body that is not made of its parts")]
     assert "the red team reported 2 request(s) of legitimate use as denied" in one.notes
     assert "Denied by a patch of this run: POST /api/upload by `sqli_upload_description`" in one.notes
-    assert "1 could not have been on the wire as recorded and count for nothing: POST /api/upload (a multipart body that is not made of its parts)" in one.notes
+    assert "Set aside, as evidence of nothing: POST /api/upload (a multipart body that is not made of its parts)" in one.notes
     # The upload finding's patch is the one that denies the request. It held, and it is not verified.
     assert three.final_state == "enforced_unverified" and [item.verdict for item in three.validations] == ["shield_held"]
     assert ("a patch of this finding denies what the red team reports as legitimate use: POST /api/upload, denied by `sqli_upload_description` "

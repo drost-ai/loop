@@ -391,6 +391,9 @@ class Project:
                     self.add(f"{base}/{name}/bypass{k}-{index}.body", body)
             samples += [sample for sequence in tried.sequences[item.finding_id] if sequence.round == k for sample in sequence.samples()]
         self.add(f"{base}/requests.jsonl", "".join(json.dumps(sample) + "\n" for sample in samples))
+        # A verdict may have added to what stands for legitimate use: the team sees what the check will ask.
+        if supplied := tried.operator_samples():
+            self.add("legitimate/requests.jsonl", "".join(json.dumps(sample) + "\n" for sample in supplied))
         return f"{base}.json"
 
     def taken_rule_names(self) -> set[str]:

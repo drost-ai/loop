@@ -155,6 +155,10 @@ class StandIn:
         # A Sentry that judges a probe by the first policy that answers it: an action enforced while another
         # is in force has its probe answered by that one, and its verification fails.
         self.first_policy_answers = False
+        # Sentry gives a target a limited number of previews of a body clause an hour. This many of the next
+        # ones are refused, as when that limit is reached; a refused preview counts as one that was asked for.
+        self.refuse_previews = 0
+        self.body_previews = 0  # previews of a body clause that were asked for, refused or not
         self.lifetime: int | None = None  # seconds an action lasts, when shorter than it asked for
         self.platform_matcher: str | None = None  # the body matcher it claims, when not the one it decides with
         self.ahead = {"seconds": 0}  # how far its clock is ahead, for a test in which time passes
@@ -282,7 +286,13 @@ class StandIn:
             self.previews += 1
             deny = body.get("deny") or {}
             named = ((deny.get("route") or {}).get("path") or {}).get("value")
-            return 200, {"preview_id": f"ip_{self.previews:026d}", "state": "insufficient", "reasons": ["hit_only capture keeps no baseline"],
+            if isinstance(deny.get("body"), dict):
+                self.body_previews += 1
+                if self.refuse_previews > 0:
+                    self.refuse_previews -= 1
+                    return error(429, "action_rate_exceeded", "target allows 60 body-clause previews per hour across all clients")
+            valid = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return 200, {"preview_id": f"ip_{self.previews:026d}", "state": "insufficient", "reasons": ["hit_only capture keeps no baseline"], "valid_until": valid,
                          "protected_violations": [{"kind": "route", "id": named}] if named in self.protected else [],
                          "labeled": {"benign_matched": []}}
         if path in ("/v1/detection-rules", "/v1/actions") and body.get("idempotency_key") in self.by_key:

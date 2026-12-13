@@ -28,8 +28,21 @@ from .contracts import HTTPExchange
 FORM = "application/x-www-form-urlencoded"
 _NAME = re.compile(rb'(?:^|[;\s])name="([^"\r\n]*)"', re.IGNORECASE)
 _FILENAME = re.compile(rb"(?:^|[;\s])filename\*?=", re.IGNORECASE)
-# A path segment that names one object, not a kind of object.
-_ID = re.compile(r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\d+|[0-9a-fA-F]{16,}|(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{20,})$")
+# A path segment that names one object, not a kind of object. A stored object is often named by an
+# id and what it was called when it was put there (`<uuid>_photo.jpg`): that is one object too.
+_ID = re.compile(r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?:[._-].*)?|\d+|[0-9a-fA-F]{16,}|(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{20,})$")
+# The query of a URL that a store signed for whoever holds it: the signature and what it was made
+# with, and nothing the holder chose. S3 and what speaks its protocol, Google Cloud Storage, Azure.
+# Each kind: the names such a query may hold, and the ones it always does.
+_SIGNED = (
+    (frozenset({"x-amz-algorithm", "x-amz-credential", "x-amz-date", "x-amz-expires", "x-amz-signedheaders", "x-amz-signature",
+                "x-amz-security-token", "x-id"}), frozenset({"x-amz-algorithm", "x-amz-credential", "x-amz-signature"})),
+    (frozenset({"awsaccesskeyid", "signature", "expires"}), frozenset({"awsaccesskeyid", "signature", "expires"})),
+    (frozenset({"x-goog-algorithm", "x-goog-credential", "x-goog-date", "x-goog-expires", "x-goog-signedheaders", "x-goog-signature"}),
+     frozenset({"x-goog-algorithm", "x-goog-credential", "x-goog-signature"})),
+    (frozenset({"sv", "ss", "srt", "sp", "se", "st", "spr", "sig", "sr", "si", "sip", "skoid", "sktid", "skt", "ske", "sks", "skv"}),
+     frozenset({"sv", "se", "sig"})),
+)
 
 
 def content_type(exchange: HTTPExchange) -> str:
@@ -144,6 +157,17 @@ def route_covers(route: str, op: str, value: str) -> bool:
         return len(wanted) == len(have) and all(a == b or a == "{id}" for a, b in zip(wanted, have, strict=True))
     lead = route_lead(route)
     return lead.startswith(value) or ("{" in route and value.startswith(lead))
+
+
+def plain_read(exchange: HTTPExchange) -> bool:
+    """Whether a request only reads: a GET or HEAD with no body, and with no query or one that is
+    the signature of a signed URL and nothing else. Such a request carries nothing its sender
+    chose but the path. A signed URL that also asks the store for something (S3's
+    `response-content-type`) is not one."""
+    if exchange.method not in ("GET", "HEAD") or exchange.body_bytes():
+        return False
+    names = {name.lower() for name, _value in urllib.parse.parse_qsl(exchange.wire_query(), keep_blank_values=True)}
+    return not names or any(always <= names <= may for may, always in _SIGNED)
 
 
 def route_key(exchange: HTTPExchange) -> tuple[str, str]:

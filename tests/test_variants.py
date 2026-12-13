@@ -118,3 +118,23 @@ def test_what_is_known_of_a_route_is_read_from_an_api_description_and_matched_to
     assert known[("PUT", "/a/{id}")].fields == {"fmt": {"query"}, "title": {"json"}, "note": {"json", "multipart"}, "file": {"multipart"}}
     assert known[("PUT", "/a/{id}")].bodies == {"json", "multipart", "application/octet-stream"}
     assert schema_operations(None) == {} and schema_operations({"paths": "x"}) == {}
+
+
+def test_a_read_that_carries_nothing_but_a_stores_signature_is_a_plain_read() -> None:
+    from drost_loop.variants import plain_read, route_key
+
+    def get(query: str = "", **more) -> bool:
+        return plain_read(HTTPExchange(method=more.pop("method", "GET"), path="/media/a", raw_query=query, **more))
+
+    s3 = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=k%2F20261213%2Fus%2Fs3%2Faws4_request&X-Amz-Date=20261213T000000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=5d"
+    assert get() and get(s3) and get(s3 + "&x-id=GetObject") and get(s3, method="HEAD")
+    assert get("AWSAccessKeyId=k&Signature=s&Expires=1700000000") and get("sv=2024-11-04&se=2026-12-13T00%3A00%3A00Z&sr=b&sp=r&sig=abc")
+    assert get("X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=c&X-Goog-Date=d&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=ab")
+    # A signed URL that also asks the store for something is not only a read, and half a signature is not one.
+    assert not get(s3 + "&response-content-type=text%2Fhtml") and not get("X-Amz-Signature=5d") and not get("sig=abc") and not get("Signature=s")
+    assert not get("sort=name") and not get(s3 + "&sort=name") and not get(s3, method="PUT") and not get(s3, method="POST", body="x")
+    # An object a store names by an id and what it was called is one object, whatever it was called.
+    stored = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b"
+    keys = {route_key(HTTPExchange(method="GET", path=f"/media/users/7/{name}")) for name in (f"{stored}_x.svg", f"{stored}_photo.html", f"{stored}.png", stored)}
+    assert keys == {("GET", "/media/users/{id}/{id}")}
+    assert route_key(HTTPExchange(method="GET", path="/media/users/7/photo_1.html")) == ("GET", "/media/users/{id}/photo_1.html")

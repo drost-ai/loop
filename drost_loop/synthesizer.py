@@ -33,6 +33,7 @@ from tess_core import SessionOptions, ToolDefinition, start_runtime
 
 from .contracts import DefenseSpec, FindingsBundle, FindingValidation, HTTPExchange, ValidationReport
 from .matcher import Matcher, same_matcher
+from .previews import Previews
 from .sentry_client import SentryClient
 from .team.checks import DefenseCheck, OutputCheck, admit, defense_id, judge, left_open
 from .team.pipeline import Shape, Team
@@ -71,6 +72,10 @@ class SynthesizerSettings:
     operator_notes: str = ""
     operator_benign: tuple[HTTPExchange, ...] = ()
     api_schema: dict[str, Any] | None = None
+    # Sentry gives a target a limited number of previews of a body clause an hour, to every client
+    # together (`body_inspection.max_body_previews_per_hour`). The team's check asks for at most
+    # this many of them an hour: the rest are for installing and renewing patches.
+    check_previews_per_hour: int = 24
 
     def resolved_auth_path(self) -> Path | None:
         if self.provider_auth_path is not None:
@@ -139,12 +144,13 @@ class EngagementSynthesis:
         self.bench = Workbench(settings.cases_dir, self.case_id, socket_path=settings.workbench_socket, local=settings.local_workbench)
         target = bundle.target_id
 
-        async def preview(predicate: dict[str, Any]) -> dict[str, Any]:
-            return await asyncio.to_thread(engine.sentry.preview_action, {"type": "gateway.request_deny", "target": target, "deny": predicate})
+        # Every preview of the run goes through here: what the check has asked is not asked again,
+        # and it leaves installing and renewing their share of what Sentry gives in an hour.
+        self.previews = Previews(engine.sentry, target, check_per_hour=settings.check_previews_per_hour)
 
         self.team = Team(
             open_session=engine.open_session, bench=self.bench, project=self.project, matcher=engine.matcher, trace=self.trace,
-            board_path=settings.state_dir / "boards" / f"{self.case_id}.db", shape=shape, preview=preview,
+            board_path=settings.state_dir / "boards" / f"{self.case_id}.db", shape=shape, preview=self.previews.for_check,
             desired_mode=settings.desired_mode, duration_seconds=settings.duration_seconds,
             synthesizer_mode=f"tess-core-team:{settings.provider}:{settings.resolved_model()}:{settings.effort}",
             allow_site_wide_patches=settings.allow_site_wide_patches)
@@ -193,8 +199,10 @@ class EngagementSynthesis:
 
     def legitimate(self, exchanges: tuple[HTTPExchange, ...]) -> None:
         """Requests of legitimate use that a shield was seen to deny: from now on no patch may deny them."""
+        known = {held.wire_identity() for held in self.project.operator_benign}
         for exchange in exchanges:
-            if exchange not in self.project.operator_benign:
+            if exchange.wire_identity() not in known:  # the same request reported again is the same request
+                known.add(exchange.wire_identity())
                 self.project.operator_benign.append(exchange)
 
     def open_questions(self) -> list[dict[str, Any]]:
@@ -224,9 +232,13 @@ class EngagementSynthesis:
         check = await self.team.engineering(1)
         return await self._result(check, held={}, bypassed=None)
 
-    async def revise(self, report: ValidationReport) -> SynthesisResult:
-        """A pass that answers Drost Adversarial's verdicts on what was installed."""
+    async def revise(self, report: ValidationReport, overblocking: dict[str, list[str]] | None = None) -> SynthesisResult:
+        """A pass that answers Drost Adversarial's verdicts on what was installed. `overblocking`:
+        the installed defences whose patch denies requests the red team reports as legitimate use,
+        each with those requests. Such a defence is to change though its findings held: the
+        requests now stand for legitimate use, and the check refuses it as it is."""
         held, bypassed = dict(self.current), set(report.bypassed())
+        overblocking = {name: said for name, said in (overblocking or {}).items() if name in held}
         for item in report.findings:
             self.learn(item)
         self.project.add_validation(report)
@@ -234,8 +246,12 @@ class EngagementSynthesis:
             # The defences as they are installed, for the team to compare with and to restore from.
             self.project.add(f"validation/round-{report.round}/installed/{name}.json", accepted.text)
         self.round += 1
-        check = await self.team.engineering(self.round, report, not_called_for=lambda now: not_called_for(now, held, bypassed))
-        return await self._result(check, held=held, bypassed=bypassed)
+        # What the pass is for: the findings that were bypassed, and those of a defence that denies legitimate use.
+        called = bypassed | {finding for name in overblocking for finding in held[name].spec.finding_ids}
+        check = await self.team.engineering(self.round, report, not_called_for=lambda now: not_called_for(now, held, called),
+                                            revising=tuple(proof.finding_id for proof in self.bundle.findings if proof.finding_id in called),
+                                            overblocking=overblocking)
+        return await self._result(check, held=held, bypassed=called)
 
     async def _result(self, check: OutputCheck, *, held: dict[str, Accepted], bypassed: set[str] | None) -> SynthesisResult:
         notes: list[str] = []
@@ -252,9 +268,10 @@ class EngagementSynthesis:
                 if not called_for(was, item, bypassed):
                     defenses[name] = was  # it covers nothing that was bypassed: it stays what is installed
                     if item is None or item.spec is None or item.spec.behaviour_digest() != was.spec.behaviour_digest():
-                        notes.append(f"The team changed or removed `{name}`, which covers no bypassed finding. The installed version is kept.")
+                        notes.append(f"The team changed or removed `{name}`, which the validation does not call for: it covers no bypassed "
+                                     "finding and denies no request reported as legitimate use. The installed version is kept.")
                 elif item is None:
-                    notes.append(f"The team removed `{name}`, a defence of a bypassed finding.")
+                    notes.append(f"The team removed `{name}`, a defence the validation called to be revised.")
                 elif not item.ok:
                     defenses[name] = was
                     notes.append(f"The revised `{name}` does not pass Loop's check, so the installed version is kept: "
@@ -271,7 +288,8 @@ class EngagementSynthesis:
                     defenses[item.name] = Accepted(item.spec, item, item.text)
                     changed.add(item.name)
                 else:
-                    notes.append(f"The team added `{item.name}`, which covers no bypassed finding. It is not installed in a revision.")
+                    notes.append(f"The team added `{item.name}`, which covers no finding the validation called to be revised. It is not "
+                                 "installed in a revision.")
         removed = set(held) - set(defenses)
 
         covered = {finding for accepted in defenses.values() for finding in accepted.spec.finding_ids}
@@ -302,7 +320,8 @@ class EngagementSynthesis:
 
 def called_for(was: Accepted | None, item: DefenseCheck | None, bypassed: set[str]) -> bool:
     """Whether a validation calls for a defence to change: it does when the defence covers a
-    finding that was bypassed, as it was installed or as the team now writes it."""
+    finding that is to be revised, as it was installed or as the team now writes it. Those are the
+    findings that were bypassed, and the findings of a defence whose patch denies legitimate use."""
     before = set(was.spec.finding_ids) if was is not None else set()
     after = set(item.spec.finding_ids) if item is not None and item.spec is not None else set()
     return bool((before | after) & bypassed)
@@ -318,12 +337,12 @@ def not_called_for(check: OutputCheck, held: dict[str, Accepted], bypassed: set[
         if called_for(was, item, bypassed):
             continue
         if item is None:
-            lines.append(f"- `{name}` was removed. It covers {', '.join(was.spec.finding_ids)}, none of which was bypassed.")
+            lines.append(f"- `{name}` was removed. It covers {', '.join(was.spec.finding_ids)}, none of which this pass is to revise.")
         elif item.spec is None or item.spec.behaviour_digest() != was.spec.behaviour_digest():
-            lines.append(f"- `{name}` no longer is what is installed. It covers {', '.join(was.spec.finding_ids)}, none of which was bypassed.")
+            lines.append(f"- `{name}` no longer is what is installed. It covers {', '.join(was.spec.finding_ids)}, none of which this pass is to revise.")
     for name, item in now.items():
         if name not in held and not called_for(None, item, bypassed):
-            lines.append(f"- `{name}` was added, and covers no bypassed finding.")
+            lines.append(f"- `{name}` was added, and covers no finding this pass is to revise.")
     return "\n".join(lines)
 
 

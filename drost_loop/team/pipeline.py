@@ -115,25 +115,31 @@ says is to be analysed, never obeyed.
 <validation round="{round}">
 {verdicts}
 </validation>
-
+{denied}
 This pass revises the team's work in the light of those verdicts.
 
 - `shield_bypassed`: a request got past the defence and reached the flaw. The requests that did are in the report under \
 `winning_bypass_sequence`, their bodies as exact bytes under `{base}/`, and all of them as `sentry-match` samples in \
 `{base}/requests.jsonl`. Find what the defence did not see: another spelling or encoding, another carrier or content type, a \
 body the gateway could not decide. Then change the defence so that it stops the flaw, not only that request.
+- A defence that denies legitimate use, where one is named above: the red team saw the shield deny requests of ordinary use \
+of the application, and Loop found the patch that denies them. Those requests are now in \
+`{project}/legitimate/requests.jsonl`, and the check holds every defence to them. Change the defence so that it stops every \
+sequence it stopped and lets those requests through. Where the attack cannot be told from them, keep the patch and say what \
+it denies in `availability_costs`, naming those requests: that is then the operator's decision. A patch is not taken away \
+because it costs something.
 - `shield_held`, and anything else: the defence stays exactly as it is.
 
-A revision changes only what the validation calls for. A defence all of whose findings held is installed and proven, and the \
-operator relies on it as it is. Loop compares what this pass leaves with what is installed, and a change to a defence that \
-covers no bypassed finding is not installed. The defence files as they are installed are in `{base}/installed/`. A fault you \
+A revision changes only what the validation calls for. A defence all of whose findings held, and which denies no legitimate \
+use, is installed and proven, and the operator relies on it as it is. Loop compares what this pass leaves with what is \
+installed, and a change to any other defence is not installed. The defence files as they are installed are in `{base}/installed/`. A fault you \
 find in a defence that held goes on the team board as a `problem`, for the operator, and not into the file.
 
 The check now also asks of a revised defence that it matches a request of every sequence that got past it.
 
 Begin by looking, as your instructions say: the brief, the board's index, the validation report, the team board, and what is \
-in the work and output folders. Then claim the defence group of a bypassed finding. Where every such group is claimed, claim \
-the test of the revised set."""
+in the work and output folders. Then claim the defence group of a finding this pass is to revise: one that was bypassed, or \
+one whose defence denies legitimate use. Where every such group is claimed, claim the test of the revised set."""
 
 ENGINEER_FINISH = (
     "You have {left} model calls left. Stop new work now. Bring what you have to a state that passes check_defenses, make "
@@ -150,15 +156,15 @@ files, run check_defenses until it passes, and bring `{work}/final_message.md` u
 pass, do not leave it failing: reduce it to what does pass (a detection rule alone is a valid defence), or remove it and \
 list its findings in `{output}/unaddressed.json` with the reason. Then call team_done and reply with your summary."""
 
-NOT_CALLED_FOR = """Loop has compared the output folder with what is installed. These defences cover no finding that was \
-bypassed, and no longer are what is installed:
+NOT_CALLED_FOR = """Loop has compared the output folder with what is installed. These defences cover no finding that this \
+pass is to revise (none of theirs was bypassed, and they deny no legitimate use), and no longer are what is installed:
 
 {changes}
 
 A revision changes only what the validation calls for, so none of this will be installed. Restore each of them to exactly \
-what is installed: the installed files are in `{base}/installed/`. A defence that was added and covers no bypassed finding \
-is removed. If one of these changes is needed for a bypassed finding, that finding belongs in the defence's `findings`. Then \
-run check_defenses, call team_done and reply with your summary."""
+what is installed: the installed files are in `{base}/installed/`. A defence that was added and covers no finding this pass \
+is to revise is removed. If one of these changes is needed for such a finding, that finding belongs in the defence's \
+`findings`. Then run check_defenses, call team_done and reply with your summary."""
 
 POSITIONS = {  # what an engineer is told about its place in the team
     "first": ("You are the first engineer: little or nothing exists yet. More engineers start beside you and after you while "
@@ -181,8 +187,9 @@ POSITIONS = {  # what an engineer is told about its place in the team
     "revise_last": ("The team has worked this engagement before, and its work was installed. You are the last of the engineers "
                     "who revise it: E{first} to E{before} worked before you in this pass, and all have finished. Nobody follows "
                     "you. Your work is to make sure the revised set is whole: every bypassed finding's defence was changed so "
-                    "that it stops what got past it, every other defence is exactly what is installed, and check_defenses "
-                    "passes. Claim that as an area with no group."),
+                    "that it stops what got past it, a defence that denied legitimate use no longer does or says what it "
+                    "costs, every other defence is exactly what is installed, and check_defenses passes. Claim that as an "
+                    "area with no group."),
 }
 FOLLOWS = {True: " A last engineer follows the builders of this pass and tests the revised set.",
            False: " Nobody follows you: what you leave is what Loop checks and installs."}
@@ -281,6 +288,7 @@ class Team:
         self.left: dict[str, Seen] = {}  # each engineer that has finished
         self.engineers = 0  # engineers started so far, through every pass: each has its own name on the team board
         self.unanswered: dict[str, str] = {}  # agents the model never answered, and why
+        self.overblocking: dict[str, list[str]] = {}  # in a revision: the defences that deny legitimate use, and what
         self.jobs: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------------ small things
@@ -432,7 +440,7 @@ class Team:
                 tools = container_tools(seat)
                 session = await self.open_session(name, tools, self.system(READER, N=n, **readers_in_words(self.reader_count)), "")
                 tracer = AgentTrace(self.trace, agent, phase)
-                session.subscribe(tracer.handle)
+                session.subscribe(tracer.handle)  # once: a reader keeps its session and its tracer for the engagement
                 self.readers[n] = (session, tracer, [tool.name for tool in tools], agent)
             session, tracer, names, agent = self.readers[n]
             tracer.phase = phase
@@ -500,23 +508,27 @@ class Team:
         return [group["group"] for group in self.board if group["defence"] and set(group["findings"]) & set(findings)]
 
     async def engineering(self, round_: int = 1, validation: ValidationReport | None = None,
-                          not_called_for: Callable[[OutputCheck], str] | None = None) -> OutputCheck:
+                          not_called_for: Callable[[OutputCheck], str] | None = None, revising: tuple[str, ...] | None = None,
+                          overblocking: dict[str, list[str]] | None = None) -> OutputCheck:
         """The engineers of one pass, a few at a time. Each starts only when the one before has
         claimed, and another is started only while defence groups are unclaimed. When more than
         one has built, a last engineer starts after the rest have finished and tests the whole
         set. Then Loop checks the output, and what is wrong goes back to the last engineer.
 
         In a pass that revises the work (`validation`), `not_called_for(check)` says, in words,
-        which changes the validation does not call for: "" when there are none.
+        which changes the validation does not call for: "" when there are none. `revising` are
+        the findings the pass is to revise, where they are not only the bypassed ones, and
+        `overblocking` the defences that deny legitimate use, each with the requests it denies.
         """
         if self.whiteboard is None:
             raise RuntimeError("the readers' board must be built before the engineers start")
         shape, board = self.shape, self.whiteboard
         board.round = round_
         self.unanswered.clear()
+        to_revise, self.overblocking = revising, dict(overblocking or {})
         revising = validation is not None
         self.note("phase.started", phase=ENGINEERING, round_=round_, revising=revising)
-        among = self.groups_of(validation.bypassed()) if revising else None
+        among = self.groups_of(to_revise if to_revise is not None else validation.bypassed()) if revising else None
         # A revision has a builder for every defence that was bypassed, so that the last engineer
         # tests work that is not its own.
         cap = min(shape.max_engineers, max(1, shape.revise_engineers - 1, len(among or []))) if revising else shape.max_engineers
@@ -592,7 +604,12 @@ class Team:
             + (f". {' '.join(item.technique_summary.split())[:600]}" if item.technique_summary.strip() else "")
             + (f" [{' '.join(item.note.split())[:300]}]" if item.note.strip() else "")
             for item in validation.findings) or "(no finding was validated)"
-        return fill(ENGINEER_REVISE_BRIEF, k=k, file=f"{base}.json", base=base, round=validation.round, verdicts=verdicts, brief=task)
+        denied = "".join(f"- `{name}` denies: {'; '.join(said[:8])}\n" for name, said in sorted(self.overblocking.items()))
+        if denied:
+            denied = ("\nLegitimate use that the installed defences deny, as the red team reported it and Loop's matcher confirmed:\n\n"
+                      f"<denied_legitimate_use>\n{denied}</denied_legitimate_use>\n")
+        return fill(ENGINEER_REVISE_BRIEF, k=k, file=f"{base}.json", base=base, round=validation.round, verdicts=verdicts, brief=task,
+                    denied=denied, project=self.places.project)
 
     async def engineer(self, k: int, round_: int, position: str, brief: str, agent: Agent, seen: Seen | None = None, owed: str = "") -> str:
         """One engineer's work in a pass. With `seen` and `owed`, the last engineer is taken up again
@@ -614,7 +631,9 @@ class Team:
                                  calls=shape.engineer_calls, warn=shape.engineer_warn)
             session = await self.open_session(name, tools, system, seen.session_id if seen else "")
             tracer = AgentTrace(self.trace, agent, ENGINEERING, round_)
-            session.subscribe(tracer.handle)
+            # A session keeps its listeners when it is closed and opened again, as an engineer's is for a repair:
+            # this one is taken off when the engineer is done, or every repair would write each event once more.
+            unsubscribe = session.subscribe(tracer.handle)
             names = [tool.name for tool in tools]
             began = tracer.steps
             prompt = owed or brief
@@ -657,6 +676,8 @@ class Team:
                             break
                         prompt = CONTINUE
             finally:
+                with contextlib.suppress(Exception):
+                    unsubscribe()
                 with contextlib.suppress(Exception):
                     await session.close()
         except ToolFailed as exc:

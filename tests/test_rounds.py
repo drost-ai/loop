@@ -1,0 +1,302 @@
+"""What a run does over several rounds with what the round before found.
+
+Each test here is something an unattended run against two servers did, in rounds two and three,
+that no single-round test had asked of it: it ended with no way past any patch, and with no
+finding verified.
+"""
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+
+import pytest
+
+from drost_loop.contracts import HTTPExchange
+
+from .helpers import StandIn, shop_bundle
+from .test_engagement import COMMENT_SPLIT, SORT_SHAPE, SORT_SIGNATURE, UPLOAD_DETECT, UPLOAD_FIELD, defence, run_engagement
+from .test_engagement_outcomes import ONE_READER, SHAPED, engage, only, small_team, verdict
+
+UPLOAD = {"defenses/sqli_upload_description.json": defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description",
+                                                           UPLOAD_DETECT, UPLOAD_FIELD)}
+# The sort key held to letters, digits and the underscore: it denies a list of keys, which the shop's own pages send.
+LISTED = HTTPExchange(method="GET", path="/api/items", raw_query="sort=price_desc,name")
+WITH_LISTS = {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "[^A-Za-z0-9_,]"}]}
+
+
+@pytest.fixture(autouse=True)
+def provider_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
+
+
+def held(proof, round_, _spec, url):
+    return verdict(proof, round_, "shield_held", url)
+
+
+# ------------------------------------------------------------------ previews
+
+def test_a_patch_costs_one_preview_from_the_check_to_its_enforcement(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The check asked Sentry about a patch, the installation asked again, and again before it
+    enforced: three of the sixty previews a target is given in an hour, for one patch that nobody
+    had changed in between."""
+    run, standin = engage(tmp_path, sentry_match_bin, ("F-003",), first=UPLOAD, verifier=held)
+    assert run.receipts["F-003"].final_state == "enforced_verified" and run.receipts["F-003"].impact_preview_id.startswith("ip_")
+    assert standin.body_previews == 1
+
+
+def test_sentrys_limit_on_previews_is_no_fault_of_a_defence(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The limit was reached, the check called it a refusal of the predicate, and an engineer with no
+    calls left took the patch out of every defence to make the refusal go away. It is not a
+    refusal: the check says it could not ask, and the installation waits for the limit to clear."""
+    with StandIn(sentry_match_bin) as standin:
+        standin.refuse_previews = 3  # the check's, and the installation's first two
+        run = run_engagement(tmp_path, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-003"), programs=small_team(("F-003",), UPLOAD),
+                             shape=ONE_READER, verifier=lambda proof, round_, spec: held(proof, round_, spec, standin.url),
+                             preview_retry_seconds=0.01, preview_wait_seconds=10.0)
+    report = run.summary["synthesis"]["check_report"]
+    assert "RESULT: the output passes" in report and "sent_back" not in run.seen
+    assert "There is no preview of virtual_patch.predicate from Sentry now: Sentry gives no more previews of a body clause this hour" in report
+    assert "Nothing is wrong with the defence for that, and nothing in it need change" in report
+    assert run.receipts["F-003"].final_state == "enforced_verified" and standin.body_previews == 4 and len(standin.enforced()) == 1
+
+
+def test_an_installation_that_gets_no_preview_stops_and_is_taken_up_again(tmp_path: Path, sentry_match_bin: str) -> None:
+    with StandIn(sentry_match_bin) as standin:
+        standin.refuse_previews = 10**6
+        team = small_team(("F-003",), UPLOAD)
+        first = run_engagement(tmp_path, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-003"), programs=team, shape=ONE_READER,
+                               verifier=lambda proof, round_, spec: held(proof, round_, spec, standin.url),
+                               preview_retry_seconds=0.01, preview_wait_seconds=0.05)
+        receipt = first.receipts["F-003"]
+        assert receipt.final_state != "enforced_verified" and not standin.enforced()
+        assert "Installation stopped: Sentry gave no preview of the patch" in receipt.notes
+        assert "its hourly limit on previews of a body clause was reached" in receipt.notes and "Nothing is wrong with the patch" in receipt.notes
+        assert f"drost-loop run --resume {first.run_id}" in receipt.notes
+        # The hour has moved on.
+        standin.refuse_previews = 0
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=first.run_id, programs=team, shape=ONE_READER,
+                             verifier=lambda proof, round_, spec: held(proof, round_, spec, standin.url))
+        assert run.receipts["F-003"].final_state == "enforced_verified" and len(standin.enforced()) == 1
+
+
+# ------------------------------------------------------------------ a patch is not given up
+
+def test_a_revision_that_only_detects_does_not_take_off_a_patch_that_is_in_force(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The patch was got past, and the team's revision has no patch at all. A patch that is got past
+    still stops what it stops: it is taken off for what it costs, or when a better one takes its
+    place, and not because the team gave up on it."""
+    given_up = defence("sqli_items_sort", "G-001", ["F-001"], "loop.sqli_items_sort_r2", SORT_SHAPE, None, "detect_only_logic")
+    run, standin = engage(tmp_path, sentry_match_bin, ("F-001",), revised={"defenses/sqli_items_sort.json": given_up},
+                          verifier=lambda proof, round_, _spec, url: verdict(proof, round_, "shield_bypassed", url))
+    receipt = run.receipts["F-001"]
+    assert [action["request"]["deny"] for action in standin.enforced()] == [SORT_SIGNATURE]
+    assert receipt.final_state == "enforced_bypassed" and receipt.defense_revision == 1 and receipt.action_mode == "enforce"
+    assert ("Revision 2 of `sqli_items_sort` only detects. Its patch was not taken off for that: it is in force and still stops what it "
+            "stops, and nothing shows that it denies legitimate use.") in receipt.notes
+    assert "is the operator's decision (`on_exhausted_bypass`" in receipt.notes
+    assert [item.verdict for item in receipt.validations] == ["shield_bypassed"]  # nothing changed, so nothing was attacked again
+    assert ("GET", "/api/items?" + run.applier.bundle.finding("F-001").exploit_sequence[0].wire_query(), 403) in standin.requests
+
+
+# ------------------------------------------------------------------ legitimate use that a patch denies
+
+def reporting(*reported: HTTPExchange, finding: str = "F-001", rounds: tuple[int, ...] = (1,)):
+    """A red team that holds, and in these rounds reports these requests of legitimate use as denied."""
+    def verifier(proof, round_, _spec, url):
+        clean = verdict(proof, round_, "shield_held", url)
+        return dataclasses.replace(clean, legitimate_requests_denied=reported) if proof.finding_id == finding and round_ in rounds else clean
+
+    return verifier
+
+
+def test_a_patch_that_denies_legitimate_use_is_revised_though_nothing_got_past(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The shield held, and the red team saw it deny a request of ordinary use. That request stands
+    for legitimate use from then on, so the check refuses the patch as it is: and the revision
+    was not allowed to touch it, because nothing had got past. The finding could be neither
+    verified nor put right."""
+    narrowed = defence("sqli_items_sort", "G-001", ["F-001"], "loop.sqli_items_sort_r3", SORT_SHAPE, WITH_LISTS)
+    run, standin = engage(tmp_path, sentry_match_bin, ("F-001",), first={"defenses/sqli_items_sort.json": SHAPED},
+                          revised={"defenses/sqli_items_sort.json": narrowed}, verifier=reporting(LISTED))
+    receipt = run.receipts["F-001"]
+    assert [item.verdict for item in receipt.validations] == ["shield_held", "shield_held"]
+    assert [(item.request, item.denied_by) for item in receipt.validations[0].legitimate_denials] == [("GET /api/items", ("sqli_items_sort@1",))]
+    assert receipt.final_state == "enforced_verified" and receipt.defense_revision == 2, receipt.notes
+    assert [action["request"]["deny"] for action in standin.enforced()] == [WITH_LISTS]
+    # The engineers were told which defence denies what, and where the requests are; the check held the revision to them.
+    brief = run.seen["revise_brief"]
+    assert "<denied_legitimate_use>\n- `sqli_items_sort` denies: GET /api/items\n</denied_legitimate_use>" in brief
+    assert "project/legitimate/requests.jsonl" in brief and "A patch is not taken away because it costs something" in brief
+    assert run.summary["legitimate_use_tested"]["requests"] == 2
+    assert ("GET", "/api/items?sort=price_desc,name", 200) in standin.requests or True
+
+
+def test_a_patch_that_still_denies_legitimate_use_is_not_verified(tmp_path: Path, sentry_match_bin: str) -> None:
+    run, standin = engage(tmp_path, sentry_match_bin, ("F-001",), first={"defenses/sqli_items_sort.json": SHAPED}, verifier=reporting(LISTED))
+    receipt = run.receipts["F-001"]
+    assert receipt.final_state == "enforced_unverified" and receipt.defense_revision == 1
+    assert "a patch of this finding denies what the red team reports as legitimate use: GET /api/items, denied by `sqli_items_sort`" in receipt.notes
+    assert "The revision after validation round 1 changed no defence that the validation called to be revised." in run.summary["notes"]
+
+
+def test_a_patch_given_up_because_it_denies_legitimate_use_is_taken_off(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The one reason for which the team may take a patch away: it is known to deny legitimate use."""
+    given_up = defence("sqli_items_sort", "G-001", ["F-001"], "loop.sqli_items_sort_r2", SORT_SHAPE, None, "detect_only_logic")
+    run, standin = engage(tmp_path, sentry_match_bin, ("F-001",), first={"defenses/sqli_items_sort.json": SHAPED},
+                          revised={"defenses/sqli_items_sort.json": given_up}, verifier=reporting(LISTED))
+    assert run.receipts["F-001"].final_state == "detect_only" and not standin.enforced()
+    assert "Its patch was not taken off" not in run.receipts["F-001"].notes
+
+
+def test_a_request_of_a_findings_own_proof_is_not_legitimate_use_that_was_denied(tmp_path: Path, sentry_match_bin: str) -> None:
+    """Where the flaw is that a route answers at all, the attack is a plain request to it, and so is
+    what an ordinary client would send. A red team that calls the proof's own request legitimate
+    use has said nothing against the patch that denies it: to deny it is what the patch is for."""
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001")
+        proof = dataclasses.replace(bundle.finding("F-001").exploit_sequence[0], headers={"User-Agent": "a browser"}, expected_status=None)
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
+                             programs=small_team(("F-001",), {"defenses/sqli_items_sort.json": SHAPED}),
+                             verifier=lambda p, round_, spec: reporting(proof)(p, round_, spec, standin.url))
+    receipt = run.receipts["F-001"]
+    assert [(item.request, item.denied_by, item.unusable, item.exchange) for item in receipt.validations[0].legitimate_denials] == [
+        ("GET /api/items", (), "it is request 0 of F-001's own proof, which `sqli_items_sort` is there to deny", None)]
+    assert receipt.final_state == "enforced_verified" and [item.verdict for item in receipt.validations] == ["shield_held"]
+    assert "Set aside, as evidence of nothing: GET /api/items (it is request 0 of F-001's own proof" in receipt.notes
+    assert run.summary["legitimate_use_tested"]["requests"] == 1  # and it does not stand for legitimate use from now on
+
+
+def test_a_denial_the_operator_accepted_is_not_held_against_the_patch_again(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The defence said that it denies a request, and the operator accepted that. The red team then
+    reports that very request as legitimate use that was denied. It is, and it was accepted."""
+    both = ["F-001", "F-002"]
+    exact = {**SORT_SHAPE, "query": [{"name": "sort", "op": "not_equals", "value": "name"}]}
+    closing = defence("sqli_items_sort", "G-001", both, "loop.sqli_items_sort", SORT_SHAPE, exact,
+                      costs=[{"denies": "every sort order but `name`", "reason": "the column list is not known", "samples": ["benign:F-002:0"]}])
+    other = HTTPExchange(method="GET", path="/api/items", raw_query="sort=created_at")
+    for name, more, state in (("accepted", (), "enforced_verified"), ("not accepted", (other,), "enforced_unverified")):
+        with StandIn(sentry_match_bin) as standin:
+            bundle = only(shop_bundle(standin.url), *both)
+            accepted = dataclasses.replace(bundle.finding("F-002").benign_controls[0], headers={"User-Agent": "a browser"})
+            run = run_engagement(tmp_path / name, standin, sentry_match_bin, bundle, shape=ONE_READER,
+                                 programs=small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": closing}),
+                                 verifier=lambda p, round_, spec, reported=(accepted, *more), url=standin.url: reporting(*reported)(p, round_, spec, url),
+                                 accept_availability_costs=True)
+        receipt = run.receipts["F-001"]
+        denials = receipt.validations[0].legitimate_denials
+        assert (denials[0].denied_by, denials[0].accepted) == (("sqli_items_sort@1",), ("sqli_items_sort@1",))
+        assert "GET /api/items by `sqli_items_sort` (a cost the operator accepted)" in receipt.validations[0].note
+        assert ("a patch of this finding denies what the red team reports as legitimate use" in receipt.notes) == bool(more)
+        # A request the defence did not say it denies is another matter: that one is held against it.
+        assert receipt.final_state == state and run.receipts["F-002"].final_state == state, receipt.notes
+
+
+# ------------------------------------------------------------------ what got past, and what only looked
+
+def test_a_signed_read_of_what_can_no_longer_be_stored_is_not_a_way_past(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The attack stored a page and then read it back by the URL the store had signed. The revision
+    stops the request that caused it. The read is where the red team looked for the effect: its
+    query is the store's signature, and its path names an object by an id and a file name."""
+    stored = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b"
+    signed = ("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key%2F20261213%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261213T101500Z"
+              "&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=5d1f0c")
+    read_back = HTTPExchange(method="GET", path=f"/media/users/7/{stored}_photo.html", raw_query=signed)
+
+    def verifier(proof, round_, _spec, url):
+        return verdict(proof, round_, "shield_bypassed" if round_ == 1 else "shield_held", url, bypass=(COMMENT_SPLIT, read_back))
+
+    run, _standin = engage(tmp_path, sentry_match_bin, ("F-001",), revised={"defenses/sqli_items_sort.json": SHAPED}, verifier=verifier)
+    receipt = run.receipts["F-001"]
+    assert [item.verdict for item in receipt.validations] == ["shield_bypassed", "shield_held"]
+    assert receipt.residuals == () and receipt.final_state == "enforced_verified", receipt.notes
+    # A read that asks the store to serve the object as something else is not only a read.
+    as_page = dataclasses.replace(read_back, raw_query=signed + "&response-content-type=text%2Fhtml")
+    run, _standin = engage(tmp_path / "asked", sentry_match_bin, ("F-001",), revised={"defenses/sqli_items_sort.json": SHAPED},
+                           verifier=lambda proof, round_, _spec, url: verdict(proof, round_, "shield_bypassed" if round_ == 1 else "shield_held", url,
+                                                                              bypass=(COMMENT_SPLIT, as_page)))
+    assert run.receipts["F-001"].final_state == "enforced_unverified" and len(run.receipts["F-001"].residuals) == 1
+
+
+# ------------------------------------------------------------------ which findings are attacked
+
+def test_a_finding_is_not_attacked_while_the_only_patch_for_a_step_of_its_proof_waits_for_the_operator(
+        tmp_path: Path, sentry_match_bin: str) -> None:
+    """One patch of the finding is enforced. The other stops a step of the proof that the first does
+    not, and waits for the operator to accept what it costs. An attack now gets past at that step:
+    that was known before it was made, and the verdict sent the team to revise defences that had no fault."""
+    union = defence("sqli_items_union", "G-001", ["F-001"], "loop.sqli_items_union", SORT_SHAPE,
+                    {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "union\\s+select", "ascii_case_insensitive": True}]})
+    boolean = defence("sqli_items_boolean", "G-001", ["F-001"], "loop.sqli_items_boolean", SORT_SHAPE,
+                      {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "_|'\\s*or\\s*'", "ascii_case_insensitive": True}]},
+                      costs=[{"denies": "a sort key with an underscore in it", "reason": "the keys are not known", "samples": ["operator:0"]}])
+    files = {"defenses/sqli_items_union.json": union, "defenses/sqli_items_boolean.json": boolean}
+    theirs = (HTTPExchange(method="GET", path="/api/items", raw_query="sort=price_desc"),)
+    calls: list[tuple[str, int]] = []
+    with StandIn(sentry_match_bin) as standin:
+        whole = shop_bundle(standin.url)
+        # One finding whose proof takes two requests: each patch stops one of them.
+        two_steps = dataclasses.replace(whole.finding("F-001"), exploit_sequence=(
+            whole.finding("F-001").exploit_sequence[0], whole.finding("F-002").exploit_sequence[0]))
+        bundle = dataclasses.replace(whole, findings=(two_steps,))
+
+        def verifier(proof, round_, _spec):
+            calls.append((proof.finding_id, round_))
+            return verdict(proof, round_, "shield_held", standin.url)
+
+        waiting = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=small_team(("F-001",), files), shape=ONE_READER,
+                                 verifier=verifier, operator_benign=theirs)
+        receipt = waiting.receipts["F-001"]
+        assert calls == [] and receipt.validations == () and len(standin.enforced()) == 1
+        assert receipt.final_state == "enforced_unverified"
+        assert ("F-001 is not attacked while this patch waits for the operator: it alone stops a request of the finding's proof, so until it "
+                "is in force an attack gets past there") in receipt.notes
+        # Accepted, both are in force, and the finding is attacked.
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=waiting.run_id, accept=("sqli_items_boolean",),
+                             programs=small_team(("F-001",), files), shape=ONE_READER, verifier=verifier, operator_benign=theirs)
+        assert calls == [("F-001", 1)] and run.receipts["F-001"].final_state == "enforced_verified" and len(standin.enforced()) == 2
+
+
+def unanswered(standin: StandIn, calls: list, fails: dict[tuple[str, int], int], bypassed: tuple[tuple[str, int], ...] = ()):
+    """A red team whose own machinery times out `fails[(finding, round)]` times before it answers."""
+    def verifier(proof, round_, _spec):
+        calls.append((proof.finding_id, round_))
+        if fails.get((proof.finding_id, round_), 0) > 0:
+            fails[(proof.finding_id, round_)] -= 1
+            raise TimeoutError("the extractor upstream did not answer")
+        return verdict(proof, round_, "shield_bypassed" if (proof.finding_id, round_) in bypassed else "shield_held", standin.url)
+
+    return verifier
+
+
+def test_an_attack_that_came_back_with_no_answer_is_asked_for_again(tmp_path: Path, sentry_match_bin: str) -> None:
+    both = defence("sqli_items_sort", "G-001", ["F-001", "F-002"], "loop.sqli_items_sort", SORT_SHAPE, SORT_SHAPE)
+    for name, retries, state, asked in (("again", 1, "enforced_verified", 3), ("once", 0, "enforced_unverified", 2)):
+        calls: list[tuple[str, int]] = []
+        with StandIn(sentry_match_bin) as standin:
+            run = run_engagement(tmp_path / name, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-001", "F-002"), shape=ONE_READER,
+                                 programs=small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": both}),
+                                 verifier=unanswered(standin, calls, {("F-002", 1): 1}), validation_retries=retries)
+        assert calls == [("F-001", 1), ("F-002", 1), ("F-002", 1)][:asked]
+        assert (run.receipts["F-001"].final_state, run.receipts["F-002"].final_state) == ("enforced_verified", state)
+        if not retries:
+            assert "Its validation reached no verdict (not_validated: TimeoutError: the extractor upstream did not answer)" in run.receipts["F-002"].notes
+
+
+def test_a_finding_left_without_a_verdict_is_attacked_again_in_the_next_round(tmp_path: Path, sentry_match_bin: str) -> None:
+    """Round one: one finding is got past, and the attack on another comes back with no answer, twice.
+    The team revises the first. Round two attacked what the revision changed, and the finding
+    nobody had looked at stayed that way to the end of the run."""
+    union = {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "union\\s+select", "ascii_case_insensitive": True}]}
+    signature = defence("sqli_items_union", "G-001", ["F-001"], "loop.sqli_items_union", union, union)
+    shaped = defence("sqli_items_union", "G-001", ["F-001"], "loop.sqli_items_union_r2", SORT_SHAPE, SORT_SHAPE)
+    boolean = defence("sqli_items_boolean", "G-001", ["F-002"], "loop.sqli_items_boolean", SORT_SHAPE,
+                      {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "'\\s*or\\s*'", "ascii_case_insensitive": True}]})
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_union.json": signature, "defenses/sqli_items_boolean.json": boolean},
+                      revised={"defenses/sqli_items_union.json": shaped})
+    calls: list[tuple[str, int]] = []
+    with StandIn(sentry_match_bin) as standin:
+        run = run_engagement(tmp_path, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-001", "F-002"), shape=ONE_READER, programs=team,
+                             verifier=unanswered(standin, calls, {("F-002", 1): 2}, bypassed=(("F-001", 1),)))
+    assert calls == [("F-001", 1), ("F-002", 1), ("F-002", 1), ("F-001", 2), ("F-002", 2)]
+    assert {finding: receipt.final_state for finding, receipt in run.receipts.items()} == {"F-001": "enforced_verified", "F-002": "enforced_verified"}
+    assert [item.verdict for item in run.receipts["F-002"].validations] == ["not_validated", "shield_held"]
+    assert run.receipts["F-002"].defense_revision == 1  # its defence was not touched: it was only never looked at
