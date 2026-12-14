@@ -519,12 +519,12 @@ class LoopApplier:
         return out
 
     def _counted(self, run: Run, finding: str) -> bool:
-        """Whether this round already has a verdict on the finding that still stands: a bypass, or
-        a hold reached against the actions that are in force now."""
+        """Whether this round already has a verdict on the finding that still stands: one reached
+        against the actions that are in force now."""
         enforced = [inst for inst in run.installed.values() if inst.state == ENFORCED and finding in inst.spec.finding_ids]
         for item in reversed(run.validations.get(finding, [])):
             if item.round == run.round and item.verdict in ("shield_held", "shield_bypassed"):
-                return item.verdict == "shield_bypassed" or not item.action_ids or _on_these(item.action_ids, enforced)
+                return not item.action_ids or _on_these(item.action_ids, enforced)
         return False
 
     async def _rounds(self, run: Run, fresh: set[str]) -> None:
@@ -1244,7 +1244,10 @@ class LoopApplier:
         gate = asyncio.Semaphore(max(1, self.cfg.max_concurrent_validations))
 
         def record(item: FindingValidation) -> None:
-            run.validations[item.finding_id] = [old for old in run.validations[item.finding_id] if old.round != round_] + [item]
+            run.validations[item.finding_id] = [
+                old for old in run.validations[item.finding_id]
+                if old.round != round_ or (old.verdict in ("shield_held", "shield_bypassed") and old.action_ids and old.action_ids != item.action_ids)
+            ] + [item]
             self._checkpoint(phase="validate")
 
         # A patch that runs short while it is attacked is renewed under the attack (`_kept_alive`). So before an

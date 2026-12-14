@@ -300,3 +300,40 @@ def test_a_finding_left_without_a_verdict_is_attacked_again_in_the_next_round(tm
     assert {finding: receipt.final_state for finding, receipt in run.receipts.items()} == {"F-001": "enforced_verified", "F-002": "enforced_verified"}
     assert [item.verdict for item in run.receipts["F-002"].validations] == ["not_validated", "shield_held"]
     assert run.receipts["F-002"].defense_revision == 1  # its defence was not touched: it was only never looked at
+
+
+def test_accepting_a_second_defence_after_a_partial_one_exhausts_its_rounds_reattacks_the_finding(
+        tmp_path: Path, sentry_match_bin: str) -> None:
+    """A finding has two patches on the same step: a narrow one with no cost, and a strict one that
+    waits for the operator. The narrow one is attacked through the last round and got past each time.
+    Once the operator accepts the strict one, the set of actions in force has changed: the old bypass
+    does not stand against it, the finding is attacked again, and the earlier bypasses stay on record."""
+    narrow_r1 = defence("sqli_items_narrow", "G-001", ["F-001"], "loop.sqli_items_narrow", SORT_SHAPE, SORT_SIGNATURE)
+    narrow_r2 = defence("sqli_items_narrow", "G-001", ["F-001"], "loop.sqli_items_narrow_r2", SORT_SHAPE, SORT_SHAPE)
+    strict = defence("sqli_items_strict", "G-001", ["F-001"], "loop.sqli_items_strict", SORT_SHAPE,
+                     {**SORT_SHAPE, "query": [{"name": "sort", "op": "not_equals", "value": "name"}]},
+                     costs=[{"denies": "every sort order except `name`", "reason": "strict allowlist", "samples": ["operator:0"]}])
+    theirs = (HTTPExchange(method="GET", path="/api/items", raw_query="sort=price_desc"),)
+    calls: list[tuple[str, int, int]] = []
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001")
+        team = small_team(("F-001",), {"defenses/sqli_items_narrow.json": narrow_r1, "defenses/sqli_items_strict.json": strict},
+                          revised={"defenses/sqli_items_narrow.json": narrow_r2, "defenses/sqli_items_strict.json": strict})
+
+        def verifier(proof, round_, _spec):
+            in_force = len(standin.enforced())
+            calls.append((proof.finding_id, round_, in_force))
+            return verdict(proof, round_, "shield_held" if in_force >= 2 else "shield_bypassed", standin.url)
+
+        first = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER,
+                               verifier=verifier, operator_benign=theirs, max_rounds=2)
+        assert first.receipts["F-001"].final_state == "enforced_bypassed"
+        assert [item["defense"] for item in first.summary["awaiting_operator"]] == ["sqli_items_strict"]
+
+        accepted = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=first.run_id, accept=("sqli_items_strict",),
+                                  programs=team, shape=ONE_READER, verifier=verifier, operator_benign=theirs, max_rounds=2)
+    receipt = accepted.receipts["F-001"]
+    assert calls == [("F-001", 1, 1), ("F-001", 2, 1), ("F-001", 2, 2)]
+    assert receipt.final_state == "enforced_verified" and receipt.costs_accepted is True
+    assert [item.verdict for item in receipt.validations] == ["shield_bypassed", "shield_bypassed", "shield_held"]
+
