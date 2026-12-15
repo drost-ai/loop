@@ -138,3 +138,13 @@ def test_a_read_that_carries_nothing_but_a_stores_signature_is_a_plain_read() ->
     keys = {route_key(HTTPExchange(method="GET", path=f"/media/users/7/{name}")) for name in (f"{stored}_x.svg", f"{stored}_photo.html", f"{stored}.png", stored)}
     assert keys == {("GET", "/media/users/{id}/{id}")}
     assert route_key(HTTPExchange(method="GET", path="/media/users/7/photo_1.html")) == ("GET", "/media/users/{id}/photo_1.html")
+
+
+def test_a_route_clause_that_ignores_case_covers_a_route_in_whatever_case() -> None:
+    from drost_loop.variants import other_case, route_covers
+
+    assert route_covers("/api/upload/{id}", "prefix", "/API/Upload/", fold=True) and not route_covers("/api/upload/{id}", "prefix", "/API/Upload/")
+    assert route_covers("/Api/Items", "exact", "/api/items", fold=True) and not route_covers("/Api/Items", "exact", "/api/items")
+    assert route_covers("/api/upload/{id}", "exact", "/API/UPLOAD/7F3A", fold=True)  # the id's place is a place, in any case
+    assert not route_covers("/api/items/{id}", "prefix", "/API/Upload/", fold=True)
+    assert other_case("/api/Items/7") == "/API/iTEMS/7" and other_case("/1/2") == "/1/2"

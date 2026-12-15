@@ -244,6 +244,36 @@ def test_a_signed_read_of_what_can_no_longer_be_stored_is_not_a_way_past(tmp_pat
     assert run.receipts["F-001"].final_state == "enforced_unverified" and len(run.receipts["F-001"].residuals) == 1
 
 
+# ------------------------------------------------------------------ a path in another case
+
+def test_a_patch_got_past_by_writing_its_path_in_another_case_is_made_to_cover_every_case(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The application, or what stands in front of it, takes /API/items for /api/items. The patch
+    names the path as the proof wrote it, and the same attack gets past in capitals. A patch for
+    each way of writing a path is no answer: the route clause is compared without regard to case,
+    and the check says so to the engineer who left the patch as it was."""
+    attack = shop_bundle("http://x").finding("F-001").exploit_sequence[0]
+    shouted = dataclasses.replace(attack, path="/API/items")
+    in_any_case = {**SORT_SHAPE, "route": {"path": {"op": "exact", "value": "/api/items", "ascii_case_insensitive": True}}}
+    folded = defence("sqli_items_sort", "G-001", ["F-001"], "loop.sqli_items_sort_r2", in_any_case, in_any_case)
+
+    def verifier(proof, round_, _spec, url):
+        return verdict(proof, round_, "shield_bypassed" if round_ == 1 else "shield_held", url, bypass=(shouted,))
+
+    run, standin = engage(tmp_path, sentry_match_bin, ("F-001",), first={"defenses/sqli_items_sort.json": SHAPED},
+                          revised={"defenses/sqli_items_sort.json": SHAPED}, repair={"defenses/sqli_items_sort.json": folded}, verifier=verifier)
+    (told,) = run.seen["sent_back"]
+    assert "no virtual patch of the defences that list F-001 matches any request of its bypass sequence 1 (GET /API/items" in told
+    assert ("GET /API/items is the path of `sqli_items_sort` (/api/items) in another case. If the application, or what stands in front of "
+            "it, takes both for the same route, `ascii_case_insensitive: true` on `route.path` makes one patch stop every way of writing "
+            "it. If it does not, that request reached something else, and what it reached is what to look at.") in told
+    receipt = run.receipts["F-001"]
+    assert receipt.final_state == "enforced_verified" and receipt.defense_revision == 2, receipt.notes
+    assert [action["request"]["deny"] for action in standin.enforced()] == [in_any_case]
+    # What got past is denied on the wire now, and so is the proof as it was written.
+    assert (receipt.live_check.earlier_bypasses_replayed, receipt.live_check.earlier_bypasses_still_open) == (1, 0)
+    assert ("GET", "/API/items?" + shouted.wire_query(), 403) in standin.requests and ("GET", "/api/items?" + attack.wire_query(), 403) in standin.requests
+
+
 # ------------------------------------------------------------------ what the application already holds
 
 def test_an_effect_brought_about_from_what_was_already_stored_is_not_a_way_past_the_patch(tmp_path: Path, sentry_match_bin: str) -> None:

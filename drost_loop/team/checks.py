@@ -479,6 +479,33 @@ def _field_rule(predicate: dict[str, Any]) -> tuple[frozenset[tuple[str, str]], 
     return (frozenset(rule), frozenset(places)) if rule else None
 
 
+def same_path(a: str, b: str, fold: bool) -> bool:
+    """Whether two paths are the same to a route clause: without regard to the case of ASCII letters where the clause says so."""
+    return a == b or (fold and variants._lower(a) == variants._lower(b))
+
+
+def _case_hint(sequence: Any, patches: list[DefenseCheck]) -> str:
+    """What to say where a request that no patch stops is the path of one of those patches written
+    in another case. Where the application routes without regard to case, a patch for the path as
+    it was written is got past by every other way of writing it. Where it does not, the request
+    reached something else (a proxy's own answer was once taken for the application's)."""
+    for exchange in sequence.exchanges:
+        path = exchange.path.split("?", 1)[0]
+        for check in patches:
+            named = ((check.spec.virtual_patch.predicate.get("route") or {}).get("path") or {})
+            value, prefix = str(named.get("value") or ""), named.get("op") == "prefix"
+            if named.get("ascii_case_insensitive") or not value:
+                continue
+            exact = path.startswith(value) if prefix else path == value
+            folded = variants._lower(path).startswith(variants._lower(value)) if prefix else variants._lower(path) == variants._lower(value)
+            if folded and not exact:
+                return (f" {exchange.method} {path} is the path of `{check.name}` ({value}) in another case. If the application, or what "
+                        "stands in front of it, takes both for the same route, `ascii_case_insensitive: true` on `route.path` makes one "
+                        "patch stop every way of writing it. If it does not, that request reached something else, and what it reached "
+                        "is what to look at.")
+    return ""
+
+
 def _second_route_fault(patch: dict[str, Any], names: list[str], places: frozenset[str], ctx: Context) -> str:
     """Why a patch that carries a proven patch's rule may not stand on its own route untested, ""
     if it may. No attack was ever sent to that route, so nothing the check does to a proven patch
@@ -496,7 +523,8 @@ def _second_route_fault(patch: dict[str, Any], names: list[str], places: frozens
                 "encoding or malformed would go through, and no attack was sent to this route to show otherwise: it must be `deny`")
     if not methods:
         return f"it names no method. Name the methods that are known to take {fields} on this route"
-    covered = {key: operation for key, operation in ctx.operations.items() if key[0] in methods and variants.route_covers(key[1], op, value)}
+    fold = bool(path.get("ascii_case_insensitive"))
+    covered = {key: operation for key, operation in ctx.operations.items() if key[0] in methods and variants.route_covers(key[1], op, value, fold)}
     for method in methods:
         if not any(key[0] == method for key in covered):
             return (f"nothing known of the application's routes (`grounding/api_schema.json`, `attack_surface.json`) says that "
@@ -509,7 +537,7 @@ def _second_route_fault(patch: dict[str, Any], names: list[str], places: frozens
     if op == "exact" and any("{" in route for route in routes):
         return (f"an exact path names one object of {routes[0]}, and leaves the others open: name the route by the prefix "
                 f"`{variants.route_lead(routes[0])}`")
-    if op != "exact" and not any("{" in route and variants.route_lead(route) == value for route in routes):
+    if op != "exact" and not any("{" in route and same_path(variants.route_lead(route), value, fold) for route in routes):
         narrow = routes[0]
         return (f"its route clause is wider than the route: name {narrow} " + (f"by the prefix `{variants.route_lead(narrow)}`" if "{" in narrow
                 else f"exactly (`{narrow}`)"))
@@ -616,7 +644,8 @@ def cover(out: OutputCheck, ctx: Context) -> None:
                     heard = at_fault[0].answered(labels[:4]) if what == "no virtual patch" else said(
                         [at_fault[0].answers.get("detection", {})[label] for label in labels[:4] if label in at_fault[0].answers.get("detection", {})])
                     problem = (f"{what} of the defences that list {finding} matches any request of its {sequence.what} ({which}): "
-                               f"{heard}. Between them they must stop every sequence, in every form it is tried in.")
+                               f"{heard}. Between them they must stop every sequence, in every form it is tried in."
+                               + (_case_hint(sequence, patches) if what == "no virtual patch" else ""))
                     for check in at_fault:
                         if problem not in refused.setdefault(check.name, set()):
                             refused[check.name].add(problem)

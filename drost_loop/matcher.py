@@ -31,6 +31,7 @@ REQUIRED_FEATURES = (
     "field_length",
     "field_negation",
     "indeterminate_reason",
+    "path_case_insensitive",
     "query_map_encoding",
 )
 DEFAULT_MAX_INSPECT_BYTES = 65536  # Sentry's default for a target's body inspection

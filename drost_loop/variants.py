@@ -143,15 +143,28 @@ def schema_operations(api_schema: Any) -> dict[tuple[str, str], Operation]:
     return out
 
 
+def _lower(path: str) -> str:
+    """A path with its ASCII letters lowered, and `{id}` left as it is: how Sentry folds a path, and no more."""
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in path)
+
+
+def other_case(path: str) -> str:
+    """The same path in another case, where it has a letter: what a router that ignores case takes for the same route."""
+    return "".join(c.lower() if c.isascii() and c.isupper() else c.upper() if c.isascii() and c.islower() else c for c in path)
+
+
 def route_lead(route: str) -> str:
     """A route's path up to its first `{id}`: the narrowest prefix that names every path of it."""
     return route[:route.index("{")] if "{" in route else route
 
 
-def route_covers(route: str, op: str, value: str) -> bool:
+def route_covers(route: str, op: str, value: str, fold: bool = False) -> bool:
     """Whether a predicate's route clause can match a request to this route (`template`). `exact`:
     the path is one of the route's. `prefix`: some path of the route begins with it, as Sentry
-    compares a prefix, character by character."""
+    compares a prefix, character by character. `fold`: the clause compares the path without
+    regard to the case of ASCII letters (`ascii_case_insensitive`)."""
+    if fold:
+        route, value = _lower(route), _lower(value)
     if op == "exact":
         wanted, have = route.split("/"), value.split("/")
         return len(wanted) == len(have) and all(a == b or a == "{id}" for a, b in zip(wanted, have, strict=True))
