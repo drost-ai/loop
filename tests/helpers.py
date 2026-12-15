@@ -158,6 +158,10 @@ class StandIn:
         # Sentry gives a target a limited number of previews of a body clause an hour. This many of the next
         # ones are refused, as when that limit is reached; a refused preview counts as one that was asked for.
         self.refuse_previews = 0
+        # What the gateway has seen answered, as Sentry gives it: a test adds the routes it needs.
+        self.route_shapes: list[dict[str, Any]] = [
+            {"method": "GET", "canonical_path": "/api/items", "total_seen": 42, "status_2xx": 42, "query_keys": ["sort"]},
+            {"method": "POST", "canonical_path": "/api/upload", "total_seen": 7, "status_2xx": 7, "content_types": ["multipart/form-data"]}]
         self.body_previews = 0  # previews of a body clause that were asked for, refused or not
         self.lifetime: int | None = None  # seconds an action lasts, when shorter than it asked for
         self.platform_matcher: str | None = None  # the body matcher it claims, when not the one it decides with
@@ -264,10 +268,7 @@ class StandIn:
                 return 200, {"grants": [{"grant_id": GRANT_ID, "revision": 1, "status": "active", "targets": ["shop-demo"],
                                          "constraints": self.constraints}]}
             if path.endswith("/route-shapes"):
-                return 200, {"format": "drost.sentry.route-shapes.v1", "target": "shop-demo", "routes": [
-                    {"method": "GET", "canonical_path": "/api/items", "total_seen": 42, "status_2xx": 42, "query_keys": ["sort"]},
-                    {"method": "POST", "canonical_path": "/api/upload", "total_seen": 7, "status_2xx": 7,
-                     "content_types": ["multipart/form-data"]}]}
+                return 200, {"format": "drost.sentry.route-shapes.v1", "target": "shop-demo", "routes": self.route_shapes}
             if path == "/v1/detection-rules":
                 return 200, {"rules": [rule for rule in self.rules if rule["status"] == "active"]}
             if path.startswith("/v1/actions/"):

@@ -3,6 +3,7 @@ board, the team board, and Loop's check of the output folder."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -278,7 +279,7 @@ def checked(project: Project, matcher: SentryMatcher, files: dict[str, str], *, 
         Workbench(project.folder.parent, project.case_id, local=True), project.bundle, matcher, project.grounding.limits,
         places=Places(), revision=1, desired_mode="enforce", duration_seconds=3600, synthesizer_mode="test", bypasses=bypasses, preview=preview,
         taken_rule_names=taken, operator_benign=project.operator_benign, route_content_types=project.route_content_types(),
-        operations=project.operations()))
+        operations=project.operations(), route_traffic=project.route_traffic()))
 
 
 def test_the_check_passes_a_whole_set_and_says_what_each_defence_matches(tmp_path: Path, sentry_match_bin: str) -> None:
@@ -634,6 +635,77 @@ def test_an_untested_patch_on_a_second_route_fails_closed_and_touches_nothing_bu
                                          "defenses/sqli_upload_edit.json": defence_file("sqli_upload_edit", ["F-003"], patch=uneven, detection=WATCH)})
     (problem,) = next(item for item in check.defenses if item.name == "sqli_upload_edit").problems
     assert "does nothing for F-003" in problem and "A patch for another route that takes the same field is accepted where" in problem
+
+
+STORED = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b"
+# What Sentry saw answered: the media that every page of the shop loads, object by object, and the routes of the bundle.
+SEEN = {"format": "drost.sentry.route-shapes.v1", "target": "shop-demo", "routes": [
+    {"method": "GET", "canonical_path": "/media/users/7/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed_portrait.png", "total_seen": 31, "status_2xx": 30, "status_4xx": 1},
+    {"method": "GET", "canonical_path": "/media/users/9/9c858901-8a57-4791-81fe-4c455b099bc9_portrait.jpg", "total_seen": 12, "status_2xx": 12},
+    {"method": "GET", "canonical_path": "/media/users/9/0f8fad5b-d9cb-469f-a165-70867728950e_x.svg", "total_seen": 3, "status_2xx": 0, "status_4xx": 3},
+    {"method": "GET", "canonical_path": "/api/items", "total_seen": 42, "status_2xx": 42, "query_keys": ["sort"]},
+    {"method": "POST", "canonical_path": "/api/upload", "total_seen": 7, "status_2xx": 7, "content_types": ["multipart/form-data"]}]}
+MEDIA = "traffic:GET /media/users/{id}/{id}"
+
+
+def stored_and_read(tmp_path: Path, name: str = "stored") -> Project:
+    """The upload finding with the read that shows its effect: what was stored is fetched back from where the shop keeps media."""
+    whole = shop_bundle("http://127.0.0.1:1")
+    upload = whole.finding("F-003")
+    read_back = HTTPExchange(method="GET", path=f"/media/users/7/{STORED}_x.svg")
+    bundle = dataclasses.replace(whole, findings=tuple(
+        dataclasses.replace(proof, exploit_sequence=(*proof.exploit_sequence, read_back)) if proof is upload else proof for proof in whole.findings))
+    project = Project(tmp_path / name, bundle, Grounding(limits=Limits(8, 65536, 3600), route_shapes=SEEN), readers=2)
+    project.stage()
+    return project
+
+
+def test_a_patch_that_closes_a_route_is_held_to_what_sentry_saw_answered_there(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The team closed the route that serves stored media, to stop the read of what the attack
+    stores. No legitimate request of the bundle was on that route, so the check saw nothing that
+    the patch denies; the team said in words that it costs something, with no request to show,
+    and once that was accepted every picture on the site was denied. Sentry had seen the route
+    answer all along."""
+    matcher = SentryMatcher(sentry_match_bin)
+    project = stored_and_read(tmp_path)
+    # One plain request for each route that Sentry saw answered and that no legitimate request of the bundle stands for.
+    traffic = [json.loads(line) for line in project.text("legitimate/traffic.jsonl").splitlines()]
+    assert [(item["label"], item["method"], item["path"], item["answered_2xx"]) for item in traffic] == [
+        (MEDIA, "GET", "/media/users/7/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed_portrait.png", 42)]
+    upload = defence_file("sqli_upload_description", ["F-003"], patch=FIELD, detection=WATCH)
+    closed = {"methods": ["GET"], "route": {"path": {"op": "prefix", "value": "/media/users/"}}}
+
+    def block(patch: dict = closed, on: Project = project, **more):
+        check = checked(on, matcher, {"defenses/sqli_upload_description.json": upload,
+                                      "defenses/media_read_block.json": defence_file("media_read_block", ["F-003"], patch=patch, detection=closed, **more)})
+        return next(item for item in check.defenses if item.name == "media_read_block")
+
+    # With nothing declared: it would deny what Sentry saw answered.
+    (problem,) = block().problems
+    assert f"virtual_patch.predicate would deny 1 legitimate request(s): {MEDIA}: match" in problem
+    assert f"A `traffic:` request is a plain request to a route on which Sentry has seen requests answered 2xx: {MEDIA} (42 answered 2xx)" in problem
+    assert "This patch denies every GET request under /media/users/, so it denies every one of them" in problem
+    # A cost in words alone is no cost the operator can weigh.
+    worded = block(availability_costs=[{"denies": "pictures stored for users", "reason": "the read is the sink", "samples": []}])
+    assert any('availability_costs[0] ("pictures stored for users") names no sample' in problem for problem in worded.problems)
+    assert any("would deny 1 legitimate request(s)" in problem for problem in worded.problems)
+    # Nor is one that names a request the patch does not deny.
+    idle = block(availability_costs=[{"denies": "pictures", "reason": "the read is the sink", "samples": [MEDIA, "benign:F-003:0"]}])
+    assert idle.problems == ["availability_costs names ['benign:F-003:0'], which the patch does not deny. Take them out: a patch waits "
+                             "for the operator only for what it does deny."]
+    # Said with the request it denies, it passes, to wait for the operator: and the check says what such a patch is.
+    declared = block(availability_costs=[{"denies": "every picture stored for a user", "reason": "the read is the sink", "samples": [MEDIA]}])
+    assert declared.ok and declared.costs_matched == [MEDIA] and declared.blocks == "every GET request under /media/users/"
+    assert "virtual_patch.predicate has no condition but the route: it denies every GET request under /media/users/, whatever the request carries." in declared.notes
+    # A patch that asks something of the request is not held to what it cannot be shown to deny.
+    asking = block({**closed, "query": [{"name": "download", "op": "present"}]})
+    assert not any("traffic:" in problem for problem in asking.problems) and asking.blocks == ""
+    # And where Sentry saw nothing answered, a route may be closed: that is what a patch for an exposed route is.
+    unseen = Project(tmp_path / "unseen", project.bundle, Grounding(limits=Limits(8, 65536, 3600)), readers=2)
+    unseen.stage()
+    assert unseen.text("legitimate/traffic.jsonl") is None
+    quiet = block(on=unseen)
+    assert quiet.ok and quiet.blocks == "every GET request under /media/users/"
 
 
 def test_a_text_only_multipart_proof_is_tried_with_a_file_beside_its_fields(tmp_path: Path, sentry_match_bin: str) -> None:

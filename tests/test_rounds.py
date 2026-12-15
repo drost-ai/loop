@@ -216,6 +216,58 @@ def test_a_signed_read_of_what_can_no_longer_be_stored_is_not_a_way_past(tmp_pat
     assert run.receipts["F-001"].final_state == "enforced_unverified" and len(run.receipts["F-001"].residuals) == 1
 
 
+# ------------------------------------------------------------------ a route that is closed
+
+def test_a_patch_that_would_close_a_route_others_use_waits_and_the_finding_is_judged_without_it(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The attack stores a file and reads it back. One patch stops the upload. Another closes the
+    route that serves every stored file, to stop the read, and Sentry has seen that route answer
+    for everybody's pictures: it says what it costs and waits for the operator. The finding does
+    not wait with it. The read is where the red team looks for the effect, the upload is what
+    causes it, and that is stopped."""
+    stored = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b"
+    media = "traffic:GET /media/users/{id}/{id}"
+    closed = {"methods": ["GET"], "route": {"path": {"op": "prefix", "value": "/media/users/"}}}
+    files = {**UPLOAD, "defenses/media_read_block.json": defence(
+        "media_read_block", "G-001", ["F-003"], "loop.media_read_block", closed, closed,
+        costs=[{"denies": "every picture stored for a user", "reason": "the read is where the stored file takes effect", "samples": [media]}])}
+    portrait = HTTPExchange(method="GET", path="/media/users/9/9c858901-8a57-4791-81fe-4c455b099bc9_portrait.jpg", headers={"Accept": "image/*"})
+    calls: list[tuple[str, int]] = []
+    with StandIn(sentry_match_bin) as standin:
+        standin.route_shapes += [
+            {"method": "GET", "canonical_path": "/media/users/7/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed_portrait.png", "total_seen": 30, "status_2xx": 30},
+            {"method": "GET", "canonical_path": portrait.path, "total_seen": 12, "status_2xx": 12}]
+        whole = shop_bundle(standin.url)
+        upload = whole.finding("F-003")
+        bundle = dataclasses.replace(whole, findings=(dataclasses.replace(upload, exploit_sequence=(
+            *upload.exploit_sequence, HTTPExchange(method="GET", path=f"/media/users/7/{stored}_x.svg"))),))
+
+        def verifier(proof, round_, _spec):
+            calls.append((proof.finding_id, round_))
+            clean = verdict(proof, round_, "shield_held", standin.url)
+            # Once the route is closed, the red team sees a picture denied, and says so.
+            return dataclasses.replace(clean, legitimate_requests_denied=(portrait,)) if len(standin.enforced()) == 2 else clean
+
+        waiting = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=small_team(("F-003",), files), shape=ONE_READER, verifier=verifier)
+        receipt = waiting.receipts["F-003"]
+        assert [action["request"]["deny"]["methods"] for action in standin.enforced()] == [["POST"]]  # the route is not closed
+        assert [(item["defense"], item["costs"][0]["samples"]) for item in waiting.summary["awaiting_operator"]] == [("media_read_block", [media])]
+        # The finding was attacked on what is in force, held, and is verified: the patch that waits would add nothing against the attack.
+        assert calls == [("F-003", 1)] and receipt.final_state == "enforced_verified", receipt.notes
+        assert ("`media_read_block` is not in force. All it would stop of this finding is a read of what the attack stores, which is stopped "
+                "where it is stored or not at all: the finding is judged on what is enforced.") in receipt.notes
+        assert "`media_read_block` has no condition but the route: it denies every GET request under /media/users/, whatever the request carries." in receipt.notes
+        assert "What is enforced for this finding is not all of its defence" not in receipt.notes
+
+        # The operator accepts that the route is closed. Then every request it denies is what was accepted.
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=waiting.run_id, accept=("media_read_block",),
+                             programs=small_team(("F-003",), files), shape=ONE_READER, verifier=verifier)
+        receipt = run.receipts["F-003"]
+        assert len(standin.enforced()) == 2 and calls == [("F-003", 1), ("F-003", 1)]
+        denial = receipt.validations[-1].legitimate_denials[0]
+        assert (denial.request, denial.denied_by, denial.accepted) == (f"GET {portrait.path}", ("media_read_block@1",), ("media_read_block@1",))
+        assert receipt.final_state == "enforced_verified", receipt.notes
+
+
 # ------------------------------------------------------------------ which findings are attacked
 
 def test_a_finding_is_not_attacked_while_the_only_patch_for_a_step_of_its_proof_waits_for_the_operator(

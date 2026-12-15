@@ -197,6 +197,7 @@ Paths are relative to the folder your commands start in.
   - `benign-large:…`: the legitimate upload with its file grown past the inspection limit, as real uploads are. `benign-multipart-bytes:…`, `benign-bytes:…`: as above.
   Legitimate samples carry `"expect_match": false`. Attack samples carry no expectation, because a sequence may include steps (a login, a setup request) that a patch should not match: the patches of a finding's defences must, between them, match at least one request of each sequence in each form.
 - `{project}/legitimate/requests.jsonl`, when it is there: legitimate requests the operator or the red team supplied beyond the findings' own controls (`operator:<n>`, and `operator-large:<n>`). No patch may match them.
+- `{project}/legitimate/traffic.jsonl`, when it is there: one plain request for each route on which Sentry has seen requests answered 2xx and for which there is no legitimate request above (`traffic:<METHOD> <route>`, with how many were answered). It says that the route is used, and nothing of what its requests carry. A patch that has no condition but the route denies every request there: it is held to these, and no other patch is.
 - `{project}/findings/index.json`: each finding's id and the name of its files.
 - `{project}/grounding/`: what Sentry says of the target. `grant.json` is the authority defences are installed under, and `limits.json` its limits in short. `route_shapes.json` is the traffic the gateway has seen, which may include attacks, the red team's among them: methods, paths, the names of query parameters, content types, status classes, and for each field how many values were seen, their lengths and their kinds of character (`field_shapes`), never a value. `active_controls.json` lists the rules and patches already installed. Where Sentry gave nothing, the file says so. `attack_surface.json` and `api_schema.json`, where present, are the application's routes as the red team or the operator gave them.
 - `{project}/operator/notes.md`, where present: what the operator says of the application and of what they accept.
@@ -275,6 +276,9 @@ class Project:
         self.add("findings/index.json", json.dumps([{"finding": finding, "name": name} for finding, name in self.names.items()], indent=1))
         if supplied := tried.operator_samples():
             self.add("legitimate/requests.jsonl", "".join(json.dumps(sample) + "\n" for sample in supplied))
+        if tried.traffic:
+            self.add("legitimate/traffic.jsonl", "".join(
+                json.dumps(exchange.sample(label, expect_match=False) | {"answered_2xx": answered}) + "\n" for label, exchange, answered in tried.traffic))
 
         grounding = self.grounding
         self.add("grounding/grant.json", json.dumps(grounding.grant, indent=2, ensure_ascii=False))
@@ -317,6 +321,15 @@ class Project:
             key = variants.route_key(HTTPExchange(method=str(method).upper(), path=str(path)))
             out.setdefault(key, set()).update(str(kind).split(";")[0].strip().lower() for kind in kinds or [])
         return out
+
+    def route_traffic(self) -> list[tuple[str, str, int]]:
+        """The paths on which Sentry has seen requests answered 2xx, each with its method and how many.
+        Its count is of every source the gateway does not leave out (`shape_exclude_sources`): where
+        the red team's own requests are not left out, they are among them."""
+        return [(str(route.get("method")), str(route.get("canonical_path")), int(route.get("status_2xx") or 0))
+                for route in (self.grounding.route_shapes or {}).get("routes") or []
+                if isinstance(route, dict) and route.get("method") and str(route.get("canonical_path") or "").startswith("/")
+                and isinstance(route.get("status_2xx"), int)]
 
     def operations(self) -> dict[tuple[str, str], variants.Operation]:
         """What is known of the application's routes, by method and path: from the operator's API
@@ -362,7 +375,7 @@ class Project:
         limits = self.grounding.limits
         return trial.context(self.bundle, None, inspect_limit=limits.inspect_limit(), max_conditions=limits.max_predicate_conditions,
                              bypasses=self.bypasses, operator_benign=self.operator_benign, route_content_types=self.route_content_types(),
-                             operations=self.operations())
+                             operations=self.operations(), route_traffic=self.route_traffic())
 
     def learn(self, item: FindingValidation) -> int:
         """Take in a verdict. A sequence that got past is from now on one every defence of its

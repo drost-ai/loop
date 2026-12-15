@@ -51,9 +51,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import AGENT_NAME, __version__
+from . import AGENT_NAME, __version__, variants
 from .adversarial_client import AdversarialLoopClient, verdict_wait_seconds
 from .previews import PreviewLimited, rate_limited
+from .team.trial import route_block
 from .checkpoint import COMPLETED, FAILED as RUN_FAILED, INTERRUPTED, RUNNING, InstalledSnapshot, RunCheckpoint
 from .contracts import (
     STATE_ABORTED,
@@ -491,23 +492,49 @@ class LoopApplier:
         run.engagement.standing({name: inst.accepted for name, inst in run.installed.items()})
         return fresh
 
+    def _causes(self, run: Run, finding: str) -> set[str]:
+        """The requests of a finding's proof, and of the sequences that got past, that may bring its
+        effect about, by their labels. In a sequence that holds a request which is more than a plain
+        read, the plain reads are where the red team looked for the effect (it reads back what it
+        stored), and the others cause it. In a sequence of plain reads only, the flaw is that the
+        route answers, and each of them is the attack."""
+        engagement = run.engagement
+        sequences = [("exploit", self.bundle.finding(finding).exploit_sequence)]
+        sequences += [(f"bypass{k}", sequence) for k, sequence in enumerate(engagement.team.bypasses.get(finding, []) if engagement is not None else [], 1)]
+        out = set()
+        for prefix, sequence in sequences:
+            reads = [variants.plain_read(exchange) for exchange in sequence]
+            out |= {f"exploit:{at}" if prefix == "exploit" else f"{prefix}:{finding}:{at}" for at, read in enumerate(reads) if not read or all(reads)}
+        return out
+
+    @staticmethod
+    def _stops(inst: Installed, finding: str) -> set[str]:
+        """The requests of a finding's proof and of the sequences that got past that a defence's patch matches, by their labels."""
+        check = inst.accepted.check
+        return {f"exploit:{at}" for at in check.matched.get(finding, [])} | {
+            label for label in check.stops if (found := _BYPASS_LABEL.match(label)) and found.group(2) == finding}
+
+    def _only_looks(self, run: Run, inst: Installed, finding: str) -> bool:
+        """Whether all that a defence's patch stops of a finding is the reading back of what the
+        attack stored. Such a patch adds nothing against the attack itself, which is stopped where
+        it goes in or not at all: whether it is in force says nothing of how the finding stands."""
+        stops = self._stops(inst, finding)
+        return bool(stops) and not stops & self._causes(run, finding)
+
     def _attackable(self, run: Run, findings: list[str]) -> list[str]:
         """Of these findings, the ones to attack now. A finding is not attacked while a patch that
         waits for the operator is the only one of its patches that stops some request of its proof,
-        or of a sequence that got past: the red team attacks a finding, not a patch, and gets past
-        where that patch is not yet in force. That is known without asking, and a verdict of
-        `shield_bypassed` for it would send the team to revise defences that have no fault. Where
-        what is enforced stops all that the waiting patch stops, the attack says something, and is made."""
-        def stops(inst: Installed, finding: str) -> set[str]:
-            check = inst.accepted.check
-            return {f"exploit:{at}" for at in check.matched.get(finding, [])} | {
-                label for label in check.stops if (found := _BYPASS_LABEL.match(label)) and found.group(2) == finding}
-
+        or of a sequence that got past, that may cause its effect (`_causes`): the red team attacks
+        a finding, not a patch, and gets past where that patch is not yet in force. That is known
+        without asking, and a verdict of `shield_bypassed` for it would send the team to revise
+        defences that have no fault. Where what is enforced stops all that the waiting patch stops,
+        the attack says something, and is made."""
         out = []
         for finding in findings:
             covering = [inst for inst in run.installed.values() if finding in inst.spec.finding_ids]
-            enforced = set().union(*(stops(inst, finding) for inst in covering if inst.state == ENFORCED))
-            waiting = [inst for inst in covering if inst.awaiting_operator and stops(inst, finding) - enforced]
+            enforced = set().union(*(self._stops(inst, finding) for inst in covering if inst.state == ENFORCED))
+            causes = self._causes(run, finding)
+            waiting = [inst for inst in covering if inst.awaiting_operator and (self._stops(inst, finding) & causes) - enforced]
             if not waiting:
                 out.append(finding)
                 continue
@@ -715,6 +742,8 @@ class LoopApplier:
         """
         spec, cfg = accepted.spec, self.cfg
         inst = Installed(accepted)
+        if accepted.spec.virtual_patch is not None and (block := route_block(accepted.spec.virtual_patch.predicate)):
+            inst.notes.append(f"`{accepted.spec.name}` has no condition but the route: it denies {block}, whatever the request carries.")
         for finding, why in (getattr(accepted.check, "admitted", None) or {}).items():
             inst.notes.append(f"`{accepted.spec.name}` matches no request of {finding}'s proof. It is installed for {finding} because {why}. "
                               "It has not been tested against an attack on its own route.")
@@ -1352,12 +1381,16 @@ class LoopApplier:
                 continue
             if not report.valid:
                 continue
-            costs = {declared[label] for label in inst.spec.cost_samples() if label in declared} if self._costs_accepted(inst.spec) else set()
+            agreed = bool(inst.spec.availability_costs) and self._costs_accepted(inst.spec)
+            costs = {declared[label] for label in inst.spec.cost_samples() if label in declared} if agreed else set()
+            # A patch with no condition but the route denies by the route alone: what the operator accepted of it
+            # is that the route is closed, and every request it denies is that cost.
+            whole_route = agreed and bool(route_block(inst.spec.virtual_patch.predicate))
             for result in report.results:
                 if result.matched:
                     at = int(result.label.split(":")[1])
                     denied_by[at].append(f"{inst.spec.name}@{inst.spec.revision}")
-                    if reported[at].wire_identity() in costs:
+                    if whole_route or reported[at].wire_identity() in costs:
                         accepted[at].append(f"{inst.spec.name}@{inst.spec.revision}")
         return tuple(LegitimateDenial(request=f"{exchange.method} {exchange.path}", denied_by=tuple(denied_by.get(at, ())), unusable=faults[at],
                                       accepted=tuple(accepted.get(at, ())), exchange=None if faults[at] else exchange)
@@ -1611,7 +1644,13 @@ class LoopApplier:
                     notes.append(last.note)
             # A finding's defence is every defence that lists it. Where one of them is not in force, what was
             # attacked and held is part of that defence, and the finding is not verified on the strength of it.
-            if undone := self._not_blocking(covering, enforced):
+            # A patch that is not in force and would stop nothing of this finding but the reading back of what the
+            # attack stored is no part of that: the attack is stopped where it goes in, by what is enforced, or not at all.
+            beside = [item for item in covering if item.state != ENFORCED and item.spec.virtual_patch is not None and self._only_looks(run, item, finding)]
+            for item in beside:
+                notes.append(f"`{item.spec.name}` is not in force. All it would stop of this finding is a read of what the attack stores, "
+                             "which is stopped where it is stored or not at all: the finding is judged on what is enforced.")
+            if undone := self._not_blocking([item for item in covering if item not in beside], enforced):
                 notes.append("What is enforced for this finding is not all of its defence: " + "; ".join(undone) + ".")
                 if state == STATE_ENFORCED_VERIFIED:
                     state = STATE_ENFORCED_UNVERIFIED

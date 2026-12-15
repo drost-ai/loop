@@ -64,7 +64,7 @@ from ..previews import PreviewLimited, rate_limited
 from ..sentry_client import SentryError
 from ..workbench import FileRefused, Workbench
 from .project import Limits, Places
-from .trial import Context, brief, context
+from .trial import Context, brief, context, route_block
 
 MAX_DEFENSES = 64  # defence files one output folder may hold
 MAX_FILE = 262_144  # bytes of one defence file
@@ -98,6 +98,7 @@ class DefenseCheck:
     # same field (`admitted`, with why): which the set decides, not the defence alone.
     unproven: list[str] = field(default_factory=list)
     admitted: dict[str, str] = field(default_factory=dict)
+    blocks: str = ""  # what its patch denies when it has no condition but the route, in words
 
     def answered(self, labels: list[str]) -> str:
         """What the matcher said of these requests, for the predicate that acts: in words, for a report."""
@@ -230,6 +231,7 @@ async def check_output(
     operator_benign: list[HTTPExchange] | None = None,
     route_content_types: dict[tuple[str, str], set[str]] | None = None,
     operations: dict[tuple[str, str], variants.Operation] | None = None,
+    route_traffic: list[tuple[str, str, int]] | None = None,
 ) -> OutputCheck:
     """Check the output folder as it stands. `bypasses` are, for each finding, the request
     sequences that got past its defences in earlier rounds: the set must stop those too."""
@@ -238,7 +240,7 @@ async def check_output(
     folder = f"{places.output}/defenses"
     ctx = context(bundle, matcher, inspect_limit=limits.inspect_limit(), max_conditions=limits.max_predicate_conditions, bypasses=bypasses,
                   operator_benign=operator_benign, route_content_types=route_content_types, allow_site_wide=allow_site_wide,
-                  operations=operations)
+                  operations=operations, route_traffic=route_traffic)
 
     listed = await bench.exec(f"ls -1A {folder} 2>/dev/null | head -n {MAX_DEFENSES * 4}", timeout=60)
     entries = [line for line in str(listed.get("output") or "").splitlines() if line.strip()]
@@ -324,12 +326,16 @@ async def judge(check: DefenseCheck, ctx: Context) -> None:
     findings it lists and over every legitimate request. What the set stops between its
     defences is decided afterwards (`cover`)."""
     spec = check.spec
+    seen = {label: answered for label, _exchange, answered in ctx.traffic}
     mine = [sequence for finding in spec.finding_ids for sequence in ctx.sequences[finding]]
     attack = [sample for sequence in mine for sample in sequence.samples()]
     benign = ctx.benign_samples()
 
     async def put(which: str, predicate: dict[str, Any]) -> dict[str, SampleResult] | None:
-        report: MatchReport = await ctx.matcher.evaluate(predicate, attack + benign, target=ctx.bundle.target_id)
+        # What Sentry saw answered on a route says that the route is used, and nothing of what its requests carry:
+        # it is put to a predicate that has no condition but the route, which denies all of it, and to no other.
+        traffic = ctx.traffic_samples() if route_block(predicate) else []
+        report: MatchReport = await ctx.matcher.evaluate(predicate, attack + benign + traffic, target=ctx.bundle.target_id)
         check.answers["patch" if which.startswith("virtual_patch") else "detection"] = {result.label: result for result in report.results}
         if not report.valid:
             check.problems.append(f"{which} is refused by Sentry's compiler: {report.error}")
@@ -356,7 +362,7 @@ async def judge(check: DefenseCheck, ctx: Context) -> None:
     detects = await put("detection_rule.predicate", spec.detection_rule.predicate)
     if detects is not None:
         check.detects = detects
-        if noisy := [detects[label] for label, _exchange in ctx.benign if label in detects]:
+        if noisy := [detects[label] for label in [*(label for label, _exchange in ctx.benign), *seen] if label in detects]:
             check.notes.append(f"detection_rule.predicate also matches {len(noisy)} legitimate request(s), so it raises incidents on "
                                f"legitimate use: {said(noisy[:4])}")
 
@@ -367,19 +373,35 @@ async def judge(check: DefenseCheck, ctx: Context) -> None:
         stops = await put("virtual_patch.predicate", spec.virtual_patch.predicate)
         if stops is not None:
             check.stops = stops
-            labels = {label for label, _exchange in ctx.benign}
+            labels = {label for label, _exchange in ctx.benign} | set(seen)
             declared = spec.cost_samples()
-            denied = [stops[label] for label, _exchange in ctx.benign if label in stops]
+            denied = [stops[label] for label in [*(label for label, _exchange in ctx.benign), *seen] if label in stops]
             matched_benign = len(denied)
+            if block := route_block(spec.virtual_patch.predicate):
+                check.blocks = block
+                check.notes.append(f"virtual_patch.predicate has no condition but the route: it denies {block}, whatever the request carries.")
             if undeclared := [result for result in denied if result.label not in declared]:
+                used = [f"{result.label} ({seen[result.label]:,} answered 2xx)" for result in undeclared if result.label in seen]
                 check.problems.append(
                     f"virtual_patch.predicate would deny {len(undeclared)} legitimate request(s): {said(undeclared[:8])}. Change the "
                     "patch so that it does not. If the hole cannot be closed without denying them, say so in the file under "
                     "`availability_costs`, naming these labels in `samples`: the patch is then installed in simulate mode, where it "
-                    "denies nothing, and enforced only when the operator accepts that cost.")
+                    "denies nothing, and enforced only when the operator accepts that cost."
+                    + (f" A `traffic:` request is a plain request to a route on which Sentry has seen requests answered 2xx: "
+                       f"{'; '.join(used[:6])}. This patch denies {block}, so it denies every one of them. A flaw is better stopped "
+                       "where the attack goes in than by closing a route that others use." if used else ""))
             if unknown := sorted(declared - labels):
-                check.problems.append(f"availability_costs names samples that are not legitimate requests of this check: {unknown[:8]}. "
-                                      "A cost with no sample of the check has an empty `samples`.")
+                check.problems.append(f"availability_costs names samples that are not legitimate requests of this check: {unknown[:8]}.")
+            for at, cost in enumerate(spec.availability_costs):
+                if not cost.samples:
+                    # The operator is asked to accept what a patch costs, and can weigh only what is shown. A cost in
+                    # words alone once put a patch in force that denied every read of a route the whole site used.
+                    check.problems.append(
+                        f"availability_costs[{at}] (\"{cost.denies[:120]}\") names no sample. A cost is a legitimate request of this "
+                        "check that the patch denies, by its label: the operator can weigh only what is shown. If the patch denies "
+                        "legitimate use that no request here shows, that is not a cost to declare but a patch to narrow; where it "
+                        "cannot be narrowed, put a `problem` on the team board asking the operator for such a request, and leave "
+                        "the patch out.")
             check.costs_matched = sorted(label for label in declared if label in stops)
             if idle := sorted(label for label in declared & labels if label not in stops):
                 # A cost keeps a patch in simulate mode until the operator has accepted it. One the patch does not have

@@ -76,6 +76,14 @@ class Context:
     # each takes and where, and the kinds of body it takes. From the operator's API description and
     # the red team's account of the routes.
     operations: dict[tuple[str, str], variants.Operation] = field(default_factory=dict)
+    # A plain request for each route on which Sentry has seen requests answered 2xx and that no
+    # legitimate request above stands for: its label, the request, and how many were answered. They
+    # say that the route is used, and nothing of what its requests carry. So they are held against a
+    # patch that has no condition but the route, which denies every one of them, and against no other.
+    traffic: list[tuple[str, HTTPExchange, int]] = field(default_factory=list)
+
+    def traffic_samples(self) -> list[dict[str, Any]]:
+        return [exchange.sample(label, expect_match=False) for label, exchange, _answered in self.traffic]
 
     def benign_samples(self) -> list[dict[str, Any]]:
         return [exchange.sample(label, expect_match=False) for label, exchange in self.benign]
@@ -106,10 +114,25 @@ def whole(exchange: HTTPExchange) -> HTTPExchange:
     return exchange.with_lost_bytes_restored() if exchange.body_is_lossy() else exchange
 
 
+MAX_TRAFFIC_ROUTES = 64
+
+
+def route_block(predicate: dict[str, Any]) -> str:
+    """What a predicate denies when it has no condition but the route: every request of its
+    methods to that path, whatever the request carries. In words; "" when it asks more of a
+    request than where it goes."""
+    path = (predicate.get("route") or {}).get("path") or {}
+    if predicate.get("query") or predicate.get("headers") or predicate.get("source") or predicate.get("body") or not path.get("value"):
+        return ""
+    methods = " and ".join(str(method).upper() for method in predicate.get("methods") or []) or "any"
+    return f"every {methods} request {'under' if path.get('op') == 'prefix' else 'to'} {path['value']}"
+
+
 def context(bundle: FindingsBundle, matcher: Matcher | None, *, inspect_limit: int | None, max_conditions: int | None = None,
             bypasses: dict[str, list[tuple[HTTPExchange, ...]]] | None = None, operator_benign: list[HTTPExchange] | None = None,
             route_content_types: dict[tuple[str, str], set[str]] | None = None, allow_site_wide: bool = False,
-            operations: dict[tuple[str, str], variants.Operation] | None = None) -> Context:
+            operations: dict[tuple[str, str], variants.Operation] | None = None,
+            route_traffic: list[tuple[str, str, int]] | None = None) -> Context:
     """Build what a set of defences is judged against, from the bundle Loop holds."""
     bypasses = bypasses or {}
     ctx = Context(bundle=bundle, matcher=matcher, inspect_limit=inspect_limit, max_conditions=max_conditions, sequences={}, benign=[],
@@ -179,6 +202,15 @@ def context(bundle: FindingsBundle, matcher: Matcher | None, *, inspect_limit: i
         if limit and (large := variants.large_upload(whole(sample), limit)) is not None:
             ctx.benign.append((f"operator-large:{at}", large))
         other_encodings("operator", str(at), sample)
+    # The routes Sentry saw answered, each by the path it saw answered most, the most used first.
+    answered: dict[tuple[str, str], tuple[int, int, str]] = {}
+    for method, path, count in route_traffic or []:
+        key = variants.route_key(HTTPExchange(method=str(method).upper(), path=path))
+        if count > 0 and key not in ctx.benign_routes:
+            total, most, best = answered.get(key, (0, 0, path))
+            answered[key] = (total + count, max(most, count), path if count > most else best)
+    for (method, route), (total, _most, path) in sorted(answered.items(), key=lambda item: (-item[1][0], item[0]))[:MAX_TRAFFIC_ROUTES]:
+        ctx.traffic.append((f"traffic:{method} {route}", HTTPExchange(method=method, path=path), total))
     return ctx
 
 
