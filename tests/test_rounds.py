@@ -125,7 +125,7 @@ def test_a_patch_that_denies_legitimate_use_is_revised_though_nothing_got_past(t
     # The engineers were told which defence denies what, and where the requests are; the check held the revision to them.
     brief = run.seen["revise_brief"]
     assert "<denied_legitimate_use>\n- `sqli_items_sort` denies: GET /api/items\n</denied_legitimate_use>" in brief
-    assert "project/legitimate/requests.jsonl" in brief and "A patch is not taken away because it costs something" in brief
+    assert "project/legitimate/requests.jsonl" in brief and "it then waits for the operator and denies nothing until they accept" in brief
     assert run.summary["legitimate_use_tested"]["requests"] == 2
     assert ("GET", "/api/items?sort=price_desc,name", 200) in standin.requests or True
 
@@ -145,6 +145,34 @@ def test_a_patch_given_up_because_it_denies_legitimate_use_is_taken_off(tmp_path
                           revised={"defenses/sqli_items_sort.json": given_up}, verifier=reporting(LISTED))
     assert run.receipts["F-001"].final_state == "detect_only" and not standin.enforced()
     assert "Its patch was not taken off" not in run.receipts["F-001"].notes
+
+
+def test_a_patch_found_to_deny_legitimate_use_does_not_stay_in_force_unaccepted(tmp_path: Path, sentry_match_bin: str) -> None:
+    """A patch went in with nothing known against it, and the red team then saw it deny ordinary
+    requests. The team cannot stop the attack without denying them, and says so: a cost for the
+    operator. Until then the patch that denies them was left in force, since a costly revision
+    waits and the installed patch stands. A patch that denies legitimate use is enforced when
+    the operator has accepted that, whenever it was found out."""
+    costly = defence("sqli_items_sort", "G-001", ["F-001"], "loop.sqli_items_sort_r2", SORT_SHAPE, SORT_SHAPE,
+                     costs=[{"denies": "a list of sort keys", "reason": "a comma cannot be told from the attack", "samples": ["operator:0"]}])
+    files = {"defenses/sqli_items_sort.json": SHAPED}
+    with StandIn(sentry_match_bin) as standin:
+        team = small_team(("F-001",), files, revised={"defenses/sqli_items_sort.json": costly})
+        waiting = run_engagement(tmp_path, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-001"), programs=team, shape=ONE_READER,
+                                 verifier=lambda proof, round_, spec: reporting(LISTED, rounds=(1, 2))(proof, round_, spec, standin.url))
+        receipt = waiting.receipts["F-001"]
+        assert not standin.enforced() and receipt.final_state == "awaiting_operator", receipt.notes
+        assert ("The patch that was in force was taken off: it denied legitimate requests already (GET /api/items, denied by `sqli_items_sort` "
+                "(reported while F-001 was attacked in round 1)), which nobody had accepted.") in receipt.notes
+        assert [(item["defense"], item["costs"][0]["samples"]) for item in waiting.summary["awaiting_operator"]] == [("sqli_items_sort", ["operator:0"])]
+        # The request goes through again.
+        assert standin.requests.count(("GET", "/api/items?sort=price_desc,name", 403)) == 0
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=waiting.run_id, accept=("sqli_items_sort",), programs=team,
+                             shape=ONE_READER, verifier=lambda proof, round_, spec: reporting(LISTED, rounds=(1, 2))(proof, round_, spec, standin.url))
+        receipt = run.receipts["F-001"]
+        assert len(standin.enforced()) == 1 and receipt.final_state == "enforced_verified" and receipt.costs_accepted is True, receipt.notes
+        assert receipt.validations[-1].legitimate_denials[0].accepted == ("sqli_items_sort@2",)
 
 
 def test_a_request_of_a_findings_own_proof_is_not_legitimate_use_that_was_denied(tmp_path: Path, sentry_match_bin: str) -> None:

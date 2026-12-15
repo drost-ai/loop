@@ -126,8 +126,9 @@ body the gateway could not decide. Then change the defence so that it stops the 
 of the application, and Loop found the patch that denies them. Those requests are now in \
 `{project}/legitimate/requests.jsonl`, and the check holds every defence to them. Change the defence so that it stops every \
 sequence it stopped and lets those requests through. Where the attack cannot be told from them, keep the patch and say what \
-it denies in `availability_costs`, naming those requests: that is then the operator's decision. A patch is not taken away \
-because it costs something.
+it denies in `availability_costs`, naming those requests: it then waits for the operator and denies nothing until they \
+accept, since a patch that denies legitimate use is enforced on the operator's word and on nobody else's. A patch whose only \
+work is to close a route that others use is better left out: stop the attack where it goes in.
 - `shield_held`, and anything else: the defence stays exactly as it is.
 
 A revision changes only what the validation calls for. A defence all of whose findings held, and which denies no legitimate \

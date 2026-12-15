@@ -276,8 +276,8 @@ class EngagementSynthesis:
                     defenses[name] = was
                     notes.append(f"The revised `{name}` does not pass Loop's check, so the installed version is kept: "
                                  + "; ".join(item.problems)[:800])
-                elif item.spec.behaviour_digest() == was.spec.behaviour_digest():
-                    defenses[name] = was
+                elif item.spec.behaviour_digest() == was.spec.behaviour_digest() and item.spec.cost_samples() == was.spec.cost_samples():
+                    defenses[name] = was  # the same rule, the same patch, and the same said of what it costs
                 else:
                     defenses[name] = Accepted(item.spec, item, item.text)
                     changed.add(name)

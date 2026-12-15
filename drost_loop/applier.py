@@ -789,7 +789,10 @@ class LoopApplier:
                 # Enforcing it denies legitimate requests, as its own defence says. That is the
                 # operator's decision: until it is made, the patch denies nothing.
                 costs = "; ".join(cost.denies for cost in spec.availability_costs)
-                if previous is not None and previous.state == ENFORCED:
+                # The patch in force may be the one that denies them: it was installed before anyone knew, and the red
+                # team then saw it deny legitimate use. It is in the place of a patch that said so from the start.
+                denies_now = self._overblocking(self.run, [previous]) if previous is not None and previous.state == ENFORCED else []
+                if previous is not None and previous.state == ENFORCED and not denies_now:
                     await self._revoke_action(simulated_id, "its cost awaits the operator", inst)
                     inst.notes.append(f"It denies legitimate requests ({costs}), which the operator has not accepted. "
                                       f"Accept with `drost-loop accept --run {self.run_id} --defense {spec.name}`.")
@@ -799,6 +802,14 @@ class LoopApplier:
                 self._seen(inst, await asyncio.to_thread(self.sentry.get_action, simulated_id))
                 inst.notes.append(f"The patch is installed in simulate mode and denies nothing. Enforcing it denies legitimate requests: "
                                   f"{costs}. That is the operator's to accept: `drost-loop accept --run {self.run_id} --defense {spec.name}`.")
+                if denies_now:
+                    # A patch that denies legitimate use is enforced when the operator has accepted that, whenever it
+                    # was found out: the one in force is taken off, and the finding waits with its revision.
+                    await self._revoke_action(previous.action_id, "it denies legitimate requests that the operator has not accepted", inst)
+                    await self._retire_rule(previous, inst)
+                    inst.notes.append("The patch that was in force was taken off: it denied legitimate requests already ("
+                                      + "; ".join(denies_now[:4]) + "), which nobody had accepted. Nothing blocks for this defence "
+                                      "until the operator accepts.")
                 await self._confirm_detection(inst)
                 return inst
 
