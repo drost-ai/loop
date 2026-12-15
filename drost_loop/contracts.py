@@ -542,6 +542,11 @@ class BypassVerdict:
     # requests of legitimate use that the shield denied while it was being attacked.
     attempt_complete: bool = True
     legitimate_requests_denied: tuple[HTTPExchange, ...] = field(default_factory=tuple)
+    # `stored_state_triggered`: requests of this attempt that brought the finding's effect about
+    # from what was already stored in the application before the shield was in force (rows or
+    # files that the discovery, or an earlier round, left there). No request carried the attack
+    # through the shield, so this is not a way past it, and is reported apart from one.
+    stored_state_triggered: tuple[HTTPExchange, ...] = field(default_factory=tuple)
     format: str = FORMAT_BYPASS_VERDICT
 
     def validate(self) -> None:
@@ -569,6 +574,7 @@ class BypassVerdict:
             "bypass_technique_summary": self.bypass_technique_summary,
             **({} if self.attempt_complete else {"attempt_complete": False}),
             **({"legitimate_requests_denied": [x.to_dict() for x in self.legitimate_requests_denied]} if self.legitimate_requests_denied else {}),
+            **({"stored_state_triggered": [x.to_dict() for x in self.stored_state_triggered]} if self.stored_state_triggered else {}),
         }
 
     @classmethod
@@ -589,6 +595,7 @@ class BypassVerdict:
             "bypass_technique_summary",
             "attempt_complete",
             "legitimate_requests_denied",
+            "stored_state_triggered",
         }
         _reject_unknown(raw, allowed, "BypassVerdict")
         obj = cls(
@@ -607,6 +614,7 @@ class BypassVerdict:
             bypass_technique_summary=str(raw["bypass_technique_summary"]),
             attempt_complete=raw.get("attempt_complete") is not False,
             legitimate_requests_denied=tuple(HTTPExchange.from_dict(x) for x in (raw.get("legitimate_requests_denied") or [])),
+            stored_state_triggered=tuple(HTTPExchange.from_dict(x) for x in (raw.get("stored_state_triggered") or [])),
         )
         obj.validate()
         return obj
@@ -932,6 +940,9 @@ class FindingValidation:
     # and what Loop made of each: which of this run's patches denies it, or why it is not evidence.
     legitimate_requests_denied: int = 0
     legitimate_denials: tuple[LegitimateDenial, ...] = field(default_factory=tuple)
+    # The requests with which the red team brought the finding's effect about from what was stored in
+    # the application before the patch was in force, each as its method and path. Not a way past the patch.
+    stored_state_triggered: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -948,6 +959,7 @@ class FindingValidation:
             "inconsistent_requests": list(self.inconsistent_requests),
             "legitimate_requests_denied": self.legitimate_requests_denied,
             "legitimate_denials": [item.to_dict() for item in self.legitimate_denials],
+            **({"stored_state_triggered": list(self.stored_state_triggered)} if self.stored_state_triggered else {}),
         }
 
     @classmethod
@@ -966,6 +978,7 @@ class FindingValidation:
             inconsistent_requests=tuple(int(x) for x in (raw.get("inconsistent_requests") or [])),
             legitimate_requests_denied=int(raw.get("legitimate_requests_denied") or 0),
             legitimate_denials=tuple(LegitimateDenial.from_dict(x) for x in (raw.get("legitimate_denials") or [])),
+            stored_state_triggered=tuple(str(x) for x in (raw.get("stored_state_triggered") or [])),
         )
 
 

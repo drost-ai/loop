@@ -98,6 +98,10 @@ ENFORCED, SIMULATED, DETECTING, REJECTED, FAILED = "enforced", "simulated", "det
 IN_FORCE = frozenset({"applied", "verified", "verification_failed"})
 GONE = frozenset({"denied", "failed", "expired", "reverted", "revoked", "revoking", "superseded"})
 _BYPASS_LABEL = re.compile(r"^bypass(\d+):(.+):(\d+)$")
+# What a verdict says where the finding's effect was brought about from what the application already held.
+_STORED_STATE = ("The red team brought this finding's effect about from what was stored in the application before the patch was in force "
+                 "({n} request(s): {requests}). No request carried the attack through the shield: that is not a way past the patch, and "
+                 "no patch at the gateway undoes what is already stored. Removing it is the application's to do.")
 
 
 @dataclass(frozen=True)
@@ -1339,6 +1343,9 @@ class LoopApplier:
                 # the engagement takes it in with the verdict (`learn`), now and when the run is resumed.
                 denials = await self._attribute(run, verdict.legitimate_requests_denied)
                 note = (note + " " + self._denials_said(denials)).strip()
+            if verdict.stored_state_triggered:
+                note = (note + " " + _STORED_STATE.format(n=len(verdict.stored_state_triggered), requests=", ".join(
+                    f"{x.method} {x.path}" for x in verdict.stored_state_triggered[:6]))).strip()
             if said == "shield_bypassed":
                 flaws = await self._proof_flaws(covering, finding, verdict.winning_bypass_sequence)
                 if flaws:
@@ -1347,7 +1354,8 @@ class LoopApplier:
             item = FindingValidation(finding, said, round_, name, verdict.variants_tested_count, verdict.bypass_technique_summary,
                                      verdict.winning_bypass_sequence, verdict.attempt_id, note=note[:900],
                                      action_ids=tuple(entry.split("@")[0] for entry in before), inconsistent_requests=flaws,
-                                     legitimate_requests_denied=len(verdict.legitimate_requests_denied), legitimate_denials=denials)
+                                     legitimate_requests_denied=len(verdict.legitimate_requests_denied), legitimate_denials=denials,
+                                     stored_state_triggered=tuple(f"{x.method} {x.path}" for x in verdict.stored_state_triggered))
             run.engagement.learn(item)
             record(item)
 
@@ -1579,6 +1587,11 @@ class LoopApplier:
                          benign_controls=lives[0].benign_controls, benign_controls_passed=lives[0].benign_controls_passed)
         last = validated[-1] if validated else None
         residuals, cautions = tuple(left.residuals.get(finding, [])), tuple(left.cautions.get(finding, []))
+        if last is not None and last.stored_state_triggered:
+            # Not a way past the patch, and not nothing: the application still holds what an earlier attack left.
+            stored = _STORED_STATE.format(n=len(last.stored_state_triggered), requests=", ".join(last.stored_state_triggered[:6]))
+            cautions += (stored,)
+            notes.append(stored)
         lapsed = [item for item in enforced if item.action_state in GONE]
         if lapsed:
             # What was enforced is not in force any more: the receipt says what protects the finding now.

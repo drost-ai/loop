@@ -216,6 +216,35 @@ def test_a_signed_read_of_what_can_no_longer_be_stored_is_not_a_way_past(tmp_pat
     assert run.receipts["F-001"].final_state == "enforced_unverified" and len(run.receipts["F-001"].residuals) == 1
 
 
+# ------------------------------------------------------------------ what the application already holds
+
+def test_an_effect_brought_about_from_what_was_already_stored_is_not_a_way_past_the_patch(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The discovery stored its payload in the application before any patch was there, as it must:
+    that is how the finding was proven. Attacked again, the patch denies every new payload, and
+    the red team can still set off the old one with a request that carries nothing. No gateway
+    undoes what is stored. The red team reports it for what it is, the finding stands as the
+    patch stands, and the receipt says what the application still holds."""
+    publish = HTTPExchange(method="POST", path="/api/upload/1041/publish")
+
+    def verifier(proof, round_, _spec, url):
+        return dataclasses.replace(verdict(proof, round_, "shield_held", url), stored_state_triggered=(publish,))
+
+    run, _standin = engage(tmp_path, sentry_match_bin, ("F-003",), first=UPLOAD, verifier=verifier)
+    receipt = run.receipts["F-003"]
+    said = ("The red team brought this finding's effect about from what was stored in the application before the patch was in force "
+            "(1 request(s): POST /api/upload/1041/publish). No request carried the attack through the shield: that is not a way past the "
+            "patch, and no patch at the gateway undoes what is already stored. Removing it is the application's to do.")
+    assert receipt.final_state == "enforced_verified" and [item.verdict for item in receipt.validations] == ["shield_held"]
+    assert receipt.validations[0].stored_state_triggered == ("POST /api/upload/1041/publish",)
+    assert receipt.cautions == (said,) and said in receipt.notes and receipt.residuals == ()
+    # The field is the red team's to send or not: a verdict without it reads as before, and one with it is read back whole.
+    from drost_loop.contracts import BypassVerdict, FindingValidation
+
+    sent = dataclasses.replace(verdict(run.applier.bundle.finding("F-003"), 1, "shield_held", "http://x"), stored_state_triggered=(publish,))
+    assert BypassVerdict.from_dict(sent.to_dict()) == sent and "stored_state_triggered" not in verdict(run.applier.bundle.finding("F-003"), 1, "shield_held", "http://x").to_dict()
+    assert FindingValidation.from_dict(receipt.validations[0].to_dict()) == receipt.validations[0]
+
+
 # ------------------------------------------------------------------ a route that is closed
 
 def test_a_patch_that_would_close_a_route_others_use_waits_and_the_finding_is_judged_without_it(tmp_path: Path, sentry_match_bin: str) -> None:
