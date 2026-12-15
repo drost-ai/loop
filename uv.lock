@@ -175,7 +175,7 @@ wheels = [
 
 [[package]]
 name = "drost-loop"
-version = "0.4.3"
+version = "0.4.4"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
