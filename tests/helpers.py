@@ -163,6 +163,10 @@ class StandIn:
             {"method": "GET", "canonical_path": "/api/items", "total_seen": 42, "status_2xx": 42, "query_keys": ["sort"]},
             {"method": "POST", "canonical_path": "/api/upload", "total_seen": 7, "status_2xx": 7, "content_types": ["multipart/form-data"]}]
         self.body_previews = 0  # previews of a body clause that were asked for, refused or not
+        # A test may have the refusals fall on one predicate only, body clause or not, and be told of each
+        # with how many are left: so that time can pass while an installation waits.
+        self.refuse_previews_of: dict[str, Any] | None = None
+        self.on_refused: Any = None
         self.lifetime: int | None = None  # seconds an action lasts, when shorter than it asked for
         self.platform_matcher: str | None = None  # the body matcher it claims, when not the one it decides with
         self.ahead = {"seconds": 0}  # how far its clock is ahead, for a test in which time passes
@@ -289,9 +293,12 @@ class StandIn:
             named = ((deny.get("route") or {}).get("path") or {}).get("value")
             if isinstance(deny.get("body"), dict):
                 self.body_previews += 1
-                if self.refuse_previews > 0:
-                    self.refuse_previews -= 1
-                    return error(429, "action_rate_exceeded", "target allows 60 body-clause previews per hour across all clients")
+            limited = deny == self.refuse_previews_of if self.refuse_previews_of is not None else isinstance(deny.get("body"), dict)
+            if limited and self.refuse_previews > 0:
+                self.refuse_previews -= 1
+                if self.on_refused is not None:
+                    self.on_refused(self.refuse_previews)
+                return error(429, "action_rate_exceeded", "target allows 60 body-clause previews per hour across all clients")
             valid = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
             return 200, {"preview_id": f"ip_{self.previews:026d}", "state": "insufficient", "reasons": ["hit_only capture keeps no baseline"], "valid_until": valid,
                          "protected_violations": [{"kind": "route", "id": named}] if named in self.protected else [],

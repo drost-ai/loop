@@ -222,6 +222,10 @@ class Run:
     renewing: asyncio.Lock = field(default_factory=asyncio.Lock)
     # The findings whose last attack came back with no answer at all, as against a verdict that could not be counted.
     unanswered: set[str] = field(default_factory=set)
+    # The defences whose installed action a revision has taken the place of, or that are being taken
+    # off, until the run's record says what stands in their place. The old action is not the run's to
+    # renew any more: a renewal of it now would put an action on Sentry that nothing knows of.
+    replacing: set[str] = field(default_factory=set)
 
 
 def _on_these(action_ids: Iterable[str], enforced: Iterable[Installed]) -> bool:
@@ -293,7 +297,10 @@ class LoopApplier:
                 log.info("synthesis round 1: %d defence(s) accepted, %d finding(s) left without one", len(run.result.defenses),
                          len(run.result.unaddressed) + len(run.result.uncovered))
                 self._checkpoint(phase="install")
-            await self._rounds(run, await self._bring_up(run))
+            # An installation can wait for a preview longer than a patch that is in force has left.
+            async with self._kept_alive(run):
+                fresh = await self._bring_up(run)
+            await self._rounds(run, fresh)
             if cfg.on_exhausted_bypass == "revoke":
                 await self._revoke_bypassed(run.installed, run.validations)
             finished = True
@@ -487,12 +494,17 @@ class LoopApplier:
                     await self._revoke_action(have.action_id, "its cost was accepted: it is installed again, to be enforced", have)
                 have = None
             before = have
-            run.installed[name] = now = await self._install(want, previous=have)
+            try:
+                run.installed[name] = now = await self._install(want, previous=have)
+            finally:
+                run.replacing.discard(name)  # the record holds what stands now: the revision, or the defence as it was
             if now is not before:
                 fresh.add(name)
             self._checkpoint(phase="install")
         for name in [name for name in run.installed if name not in result.defenses]:
-            await self._release(run.installed.pop(name), "no longer in the set of defences")
+            async with run.renewing:  # not while it is being renewed: what is taken off is the action that is in force
+                gone = run.installed.pop(name)
+            await self._release(gone, "no longer in the set of defences")
         run.engagement.standing({name: inst.accepted for name, inst in run.installed.items()})
         return fresh
 
@@ -614,7 +626,8 @@ class LoopApplier:
             if not run.result.changed and not run.result.removed:
                 run.notes.append(f"The revision after validation round {run.round} changed no defence that the validation called to be revised.")
                 return
-            await self._bring_up(run)
+            async with self._kept_alive(run):  # as for the first installation: what is in force stays so meanwhile
+                await self._bring_up(run)
             run.round += 1
             # What the revision changed is attacked, and with it what an earlier round left without a verdict.
             owed = {finding for finding, items in run.validations.items() if items and items[-1].verdict == VALIDATION_NOT_RUN}
@@ -761,8 +774,9 @@ class LoopApplier:
 
             if spec.virtual_patch is None:
                 if previous is not None:
-                    if previous.action_id:
-                        await self._revoke_action(previous.action_id, f"revision {spec.revision} of {spec.name} only detects", inst)
+                    async with self._taking_over(previous):
+                        if previous.action_id:
+                            await self._revoke_action(previous.action_id, f"revision {spec.revision} of {spec.name} only detects", inst)
                     await self._retire_rule(previous, inst)
                 inst.state = DETECTING
                 await asyncio.sleep(cfg.policy_sync_wait_seconds)
@@ -781,7 +795,8 @@ class LoopApplier:
                 return await self._not_installed(inst, previous, FAILED)
             if cfg.desired_mode == "simulate":
                 if previous is not None:
-                    await self._release(previous, f"superseded by revision {spec.revision} of {spec.name}")
+                    async with self._taking_over(previous):
+                        await self._release(previous, f"superseded by revision {spec.revision} of {spec.name}")
                 inst.action_id, inst.mode, inst.state = simulated_id, "simulate", SIMULATED
                 self._seen(inst, await asyncio.to_thread(self.sentry.get_action, simulated_id))
                 return inst
@@ -805,7 +820,8 @@ class LoopApplier:
                 if denies_now:
                     # A patch that denies legitimate use is enforced when the operator has accepted that, whenever it
                     # was found out: the one in force is taken off, and the finding waits with its revision.
-                    await self._revoke_action(previous.action_id, "it denies legitimate requests that the operator has not accepted", inst)
+                    async with self._taking_over(previous):
+                        await self._revoke_action(previous.action_id, "it denies legitimate requests that the operator has not accepted", inst)
                     await self._retire_rule(previous, inst)
                     inst.notes.append("The patch that was in force was taken off: it denied legitimate requests already ("
                                       + "; ".join(denies_now[:4]) + "), which nobody had accepted. Nothing blocks for this defence "
@@ -818,12 +834,15 @@ class LoopApplier:
                 return await self._not_installed(inst, previous, REJECTED)
             # Enforce. A revision replaces the patch that is in force; a first installation promotes
             # the simulated one. Either way it is the next revision of one policy, put in place in one step.
-            in_force = previous.action_id if previous is not None and previous.mode == "enforce" and previous.action_id else ""
-            enforced_id = await self._enforce(spec, inst, renews=in_force or simulated_id)
-            # From here the new action exists on Sentry. It is recorded at once, so that whatever
-            # happens next the receipt names what is in force.
-            replaced = True
-            inst.action_id, inst.mode = enforced_id, "enforce"
+            # The action in force is read at this moment and not before: while the revision was previewed and
+            # simulated, which can take long, it was kept in force as every patch is, and may have been renewed.
+            async with self._taking_over(previous):
+                in_force = previous.action_id if previous is not None and previous.mode == "enforce" and previous.action_id else ""
+                enforced_id = await self._enforce(spec, inst, renews=in_force or simulated_id)
+                # From here the new action exists on Sentry. It is recorded at once, so that whatever
+                # happens next the receipt names what is in force.
+                replaced = True
+                inst.action_id, inst.mode = enforced_id, "enforce"
             if in_force:
                 await self._revoke_action(simulated_id, f"revision {spec.revision} of {spec.name} is enforced", inst)
             if previous is not None:
@@ -852,6 +871,19 @@ class LoopApplier:
                 return await self._not_installed(inst, previous, FAILED)
             inst.state = FAILED
         return inst
+
+    @contextlib.asynccontextmanager
+    async def _taking_over(self, previous: Installed | None):
+        """The moment a defence's installed action is replaced or taken off. A renewal that is under
+        way finishes first, so that the action named here is the one that is in force; and none
+        of this defence begins afterwards, until the run's record holds what took its place. Without
+        this a renewal and a replacement of one action cross: Sentry refuses to renew what was just
+        renewed, the new patch is installed beside it, and the renewed action is left in force
+        with nothing to answer for it."""
+        async with self.run.renewing:
+            if previous is not None:
+                self.run.replacing.add(previous.spec.name)
+            yield
 
     async def _not_installed(self, inst: Installed, previous: Installed | None, state: str) -> Installed:
         """The defence did not go in. A first installation is left in that state, with its detection
@@ -1177,8 +1209,12 @@ class LoopApplier:
     @contextlib.asynccontextmanager
     async def _kept_alive(self, run: Run):
         """While the body runs, keep what the run has enforced in force. A validation of several
-        findings and a revision by the team each take longer than a patch may last, and a patch
-        that runs out meanwhile leaves its findings open until somebody notices."""
+        findings, a revision by the team and an installation that waits for a preview each take
+        longer than a patch may last, and a patch that runs out meanwhile leaves its findings open
+        until somebody notices.
+
+        A defence that is being revised is kept in force like any other until the moment its
+        revision takes its place (`_taking_over`): the wait is before that moment, not after."""
         stop = asyncio.Event()
 
         async def keep() -> None:
@@ -1192,6 +1228,8 @@ class LoopApplier:
                     async with run.renewing:
                         renewed = False
                         for inst in list(run.installed.values()):
+                            if inst.spec.name in run.replacing:
+                                continue  # its action has been replaced or is being taken off: it is not this record's to renew
                             renewed |= await self._renew_if_short(inst, max(self.cfg.renew_margin_seconds, 3 * every), "while the run was still at work")
                         if renewed:
                             self._checkpoint()

@@ -254,6 +254,69 @@ def test_a_patch_renewed_while_it_is_attacked_is_the_same_patch(tmp_path: Path, 
     assert "while the run was still at work" in one.notes
 
 
+def test_a_patch_is_kept_in_force_while_its_revision_waits_to_be_installed(tmp_path: Path, sentry_match_bin: str, clock: dict) -> None:
+    """Sentry gives a target a limited number of previews an hour, and a revision that gets none
+    waits for the hour to move on: longer than the patch it is to replace may have left. That
+    patch is kept in force like any other until the moment the revision takes its place, and the
+    revision then takes the place of the action that is in force, not of the one that was when
+    its installation began."""
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": SIGNATURE}, revised={"defenses/sqli_items_sort.json": SHAPED})
+    with StandIn(sentry_match_bin) as standin:
+        standin.lifetime, standin.ahead = 300, clock
+        standin.refuse_previews_of = SORT_SHAPE  # no preview of the revision for a while: of nothing else
+
+        def passing(left: int) -> None:
+            if left == 20:  # well into the installation's wait: most of the installed patch's time goes by
+                clock["seconds"] = 280
+
+        def verifier(proof, round_, _spec):
+            if (proof.finding_id, round_) == ("F-002", 1):
+                standin.refuse_previews, standin.on_refused = 40, passing
+            return verdict(proof, round_, "shield_bypassed" if (proof.finding_id, round_) == ("F-001", 1) else "shield_held", standin.url)
+
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=verifier,
+                             keep_alive_seconds=0.02, preview_retry_seconds=0.02)
+        simulated, first, kept, trial, revised = standin.actions
+        assert standin.refuse_previews == 0 and len(standin.enforced()) == 1
+    # While the revision waited for its preview, the patch in force was renewed. Then the revision took the place of
+    # the renewal: one policy, each action the next revision of it, and no action left in force that nothing answers for.
+    assert kept["renews"] == first["action_id"] and kept["request"]["deny"] == SORT_SIGNATURE and kept["mode"] == "enforce"
+    assert trial["mode"] == "simulate" and revised["renews"] == kept["action_id"] and revised["request"]["deny"] == SORT_SHAPE
+    assert [action["state"] for action in (simulated, first, kept, revised)] == ["superseded", "superseded", "superseded", "applied"]
+    assert [event for event in standin.events if event[0] == "action.revoked"] == [("action.revoked", trial["action_id"])]
+    assert {finding: receipt.final_state for finding, receipt in run.receipts.items()} == {"F-001": "enforced_verified", "F-002": "enforced_verified"}
+    assert run.receipts["F-001"].action_id == revised["action_id"] and "could not be renewed" not in run.receipts["F-001"].notes
+
+
+def test_what_is_in_force_is_kept_so_while_an_accepted_patch_waits_to_be_installed(tmp_path: Path, sentry_match_bin: str, clock: dict) -> None:
+    """The operator accepts a patch, and its installation waits for a preview. The run's other
+    patches are in force meanwhile, with what time they had left when the run that installed
+    them ended: they are renewed while this one waits."""
+    sort = defence("sqli_items_sort", "G-001", ["F-001"], "loop.sqli_items_sort", SORT_SHAPE, SORT_SHAPE)
+    team = small_team(("F-001", "F-003"), {"defenses/sqli_items_sort.json": sort, "defenses/sqli_upload_description.json": COSTLY})
+    with StandIn(sentry_match_bin) as standin:
+        standin.lifetime, standin.ahead = 300, clock
+        bundle = only(shop_bundle(standin.url), "F-001", "F-003")
+        waiting = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team, shape=ONE_READER, verifier=held(standin))
+        (in_force,) = standin.enforced()
+        assert in_force["request"]["deny"] == SORT_SHAPE and waiting.receipts["F-003"].final_state == "awaiting_operator"
+
+        def passing(left: int) -> None:
+            if left == 20:
+                clock["seconds"] = 280
+
+        standin.refuse_previews, standin.on_refused = 40, passing  # of a body clause: the upload's
+        run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=waiting.run_id, accept=("sqli_upload_description",), programs=nobody,
+                             shape=ONE_READER, verifier=held(standin), keep_alive_seconds=0.02, preview_retry_seconds=0.02)
+        renewal = next(action for action in standin.actions if action["renews"] == in_force["action_id"])
+        upload = next(action for action in standin.enforced() if action["request"]["deny"] != SORT_SHAPE)
+        # The sort patch was renewed before the upload's patch went in: that is, while it waited.
+        assert standin.actions.index(renewal) < standin.actions.index(upload) and len(standin.enforced()) == 2
+    assert {finding: receipt.final_state for finding, receipt in run.receipts.items()} == {"F-001": "enforced_verified", "F-003": "enforced_verified"}
+    assert "No patch is in force" not in run.receipts["F-001"].notes
+
+
 def test_a_patch_is_kept_in_force_while_the_team_revises(tmp_path: Path, sentry_match_bin: str, clock: dict) -> None:
     """A revision takes the team longer than a patch lasts. The patch that is in force, bypassed
     as it is, still stops what it stops: it is renewed while they work, and the revision then
