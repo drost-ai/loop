@@ -509,11 +509,13 @@ def test_a_denial_of_legitimate_use_belongs_to_the_patch_that_denies_it(tmp_path
     assert "the red team reported 2 request(s) of legitimate use as denied" in one.notes
     assert "Denied by a patch of this run: POST /api/upload by `sqli_upload_description`" in one.notes
     assert "Set aside, as evidence of nothing: POST /api/upload (a multipart body that is not made of its parts)" in one.notes
-    # The upload finding's patch is the one that denies the request. It held, and it is not verified.
-    assert three.final_state == "enforced_unverified" and [item.verdict for item in three.validations] == ["shield_held"]
-    assert ("a patch of this finding denies what the red team reports as legitimate use: POST /api/upload, denied by `sqli_upload_description` "
-            "(reported while F-001 was attacked in round 1)") in three.notes
-    assert "Whether those requests are legitimate is the operator's to say" in three.notes
+    # The upload finding's patch is the one that denies the request. It held, and it is not verified: nobody accepted
+    # what it denies, so when the rounds end it is taken off and waits for the operator.
+    assert three.final_state == "awaiting_operator" and [item.verdict for item in three.validations] == ["shield_held"]
+    assert ("The patch that was in force was taken off: it denied legitimate requests already (POST /api/upload, denied by "
+            "`sqli_upload_description` (reported while F-001 was attacked in round 1)), which nobody had accepted.") in three.notes
+    assert "That is the operator's to accept: `drost-loop accept" in three.notes
+    assert [cost["denies"] for cost in three.availability_costs] == ["POST /api/upload"] and not three.costs_accepted
     # Only what was on the wire stands for legitimate use from now on: the description of a body does not.
     assert run.summary["legitimate_use_tested"]["requests"] == 5
 

@@ -105,6 +105,8 @@ class RunCheckpoint:
     validations: dict[str, list[FindingValidation]] = field(default_factory=dict)
     pending: list[str] | None = None  # the findings still to validate in this round; None: not recorded
     accepted_costs: list[str] = field(default_factory=list)  # defences whose declared costs the operator accepted
+    # requests reported as legitimate use that a patch was found to deny, by defence: its cost, for the operator to accept
+    found_costs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     failure: str = ""
     updated_at: str = field(default_factory=utc_now_iso)
@@ -134,6 +136,7 @@ class RunCheckpoint:
             "validations": {finding: [item.to_dict() for item in items] for finding, items in self.validations.items()},
             "pending": self.pending,
             "accepted_costs": sorted(self.accepted_costs),
+            "found_costs": {name: list(items) for name, items in self.found_costs.items()},
             "notes": list(self.notes),
             "failure": self.failure,
         }
@@ -182,6 +185,7 @@ class RunCheckpoint:
             validations={str(finding): [FindingValidation.from_dict(x) for x in (items or [])] for finding, items in (raw.get("validations") or {}).items()},
             pending=[str(x) for x in pending] if isinstance(pending, list) else None,
             accepted_costs=[str(x) for x in (raw.get("accepted_costs") or [])],
+            found_costs={str(name): [dict(item) for item in (items or [])] for name, items in (raw.get("found_costs") or {}).items()},
             notes=[str(note) for note in (raw.get("notes") or [])],
             failure=str(raw.get("failure") or ""),
             updated_at=str(raw.get("updated_at") or ""),

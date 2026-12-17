@@ -30,7 +30,10 @@ Drost Adversarial returned `shield_held` against the actions that are in force n
 request that got past in an earlier round is left unstopped. Anything less has its own state.
 A finding Drost Adversarial still gets past after the last round is `enforced_bypassed`: its
 patch stays in force, because it still stops what it stops and may cover findings that held,
-and the receipt says it is partial.
+and the receipt says it is partial. A patch the red team reports denying legitimate use, which
+nobody accepted, is not left in force when the rounds end: it goes back to simulate mode and
+waits for the operator, with what it was found to deny as its cost, which the operator accepts
+as they would a declared one.
 
 A run can be interrupted and taken up again (`--resume`). What it had decided comes from its
 checkpoint. What is installed comes from Sentry: a patch that expired is installed again, and
@@ -217,6 +220,10 @@ class Run:
     pending: list[str] | None = None  # findings still to validate in this round; None: not yet worked out
     phase: str = "synthesis"
     accepted_costs: set[str] = field(default_factory=set)  # defences whose declared costs the operator accepted
+    # What the red team reported as legitimate use that a patch was found to deny, and nobody had accepted, by defence:
+    # each request with its record. A cost as a declared one is, and the operator's to accept (`drost-loop accept`) in
+    # the same way; until then the patch denies nothing.
+    found_costs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     # One renewal at a time, and none while a validation asks Sentry what is in force: in the middle
     # of a renewal the old action is already superseded and the new one is not yet recorded.
     renewing: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -379,6 +386,7 @@ class LoopApplier:
         run.round, run.synthesis_round, run.pending, run.phase = ckpt.round, ckpt.synthesis_round, ckpt.pending, ckpt.phase
         run.notes = list(ckpt.notes)
         run.accepted_costs |= set(ckpt.accepted_costs)
+        run.found_costs = {name: list(items) for name, items in ckpt.found_costs.items()}
         engagement = run.engagement = await self.synthesizer.open(bundle, grounding, self.run_id, case_id=ckpt.case_id, reuse_existing=True)
         for items in run.validations.values():
             for item in items:
@@ -489,7 +497,46 @@ class LoopApplier:
         return not self._overblocking(run, [have])
 
     def _costs_accepted(self, spec: DefenseSpec) -> bool:
+        if spec.name in self.run.found_costs and spec.name not in self.run.accepted_costs:
+            # Found out, not declared: nobody accepted it in advance, whatever is accepted in advance of what defences declare.
+            return False
         return not spec.availability_costs or self.cfg.accept_availability_costs or spec.name in self.run.accepted_costs
+
+    def _found_costs(self, name: str) -> list[dict[str, Any]]:
+        """The costs a defence was found to have, in the form of a declared one, for the receipt and the operator."""
+        return [{"denies": item["request"], "reason": f"Drost Adversarial reported it as legitimate use while it attacked {item['finding']} "
+                 f"in round {item['round']}, and this patch denies it", "samples": []} for item in self.run.found_costs.get(name, ())]
+
+    def _found(self, run: Run, inst: Installed) -> list[dict[str, Any]]:
+        """What the red team reported as legitimate use that this enforced patch denies as it stands, and that nobody
+        accepted (as `_overblocking` counts it), each request with its record: from the latest validation of every finding."""
+        name = f"{inst.spec.name}@{inst.spec.revision}"
+        in_force = {f"{other.spec.name}@{other.spec.revision}" for other in run.installed.values() if other.state == ENFORCED}
+        out: dict[str, dict[str, Any]] = {}
+        for items in run.validations.values():
+            last = items[-1] if items else None
+            for denial in (last.legitimate_denials if last else ()):
+                if denial.exchange is None or any(other in in_force for other in denial.accepted):
+                    continue
+                if name in denial.denied_by and name not in denial.accepted:
+                    record = denial.exchange.to_dict()
+                    out.setdefault(json.dumps(record, sort_keys=True), {"request": denial.request, "exchange": record,
+                                                                        "finding": last.finding_id, "round": last.round})
+        return list(out.values())
+
+    async def _hold_back(self, run: Run, overblocked: dict[str, list[str]]) -> None:
+        """The rounds are over, and these enforced patches deny what the red team reported as legitimate use, which
+        nobody accepted. A patch found to deny legitimate use is taken off until the operator accepts it: each goes back
+        to simulate mode, where it denies nothing, as a patch that declared that cost would have waited from the start.
+        What it was found to deny is recorded as its cost, for the operator to accept (`drost-loop accept`)."""
+        for name in overblocked:
+            have = run.installed.get(name)
+            if have is None or have.state != ENFORCED or not (found := self._found(run, have)):
+                continue
+            run.found_costs[name] = found
+            async with self._kept_alive(run):
+                run.installed[name] = await self._install(have.accepted, previous=have, again="held")
+            self._checkpoint(phase="install")
 
     async def _bring_up(self, run: Run) -> set[str]:
         """Install every defence of the wanted set that is not installed as wanted, and take off
@@ -513,16 +560,24 @@ class LoopApplier:
             result.removed.discard(name)
         for name in self._order(result.defenses):
             want, have = result.defenses[name], run.installed.get(name)
+            again = ""  # a second installation of the same revision, and why
             if have is not None and have.spec.revision == want.spec.revision and have.spec.behaviour_digest() == want.spec.behaviour_digest():
-                if not (have.awaiting_operator and self._costs_accepted(want.spec)):
+                accepted_now = have.awaiting_operator and self._costs_accepted(want.spec)
+                # A patch found to deny legitimate use that is still in force (taking it off was cut short) is taken off now.
+                held = have.state == ENFORCED and name in run.found_costs and not self._costs_accepted(want.spec)
+                if not (accepted_now or held):
                     continue
-                # The operator accepted its cost: the simulated patch gives way to an enforced one.
-                if have.action_id:
-                    await self._revoke_action(have.action_id, "its cost was accepted: it is installed again, to be enforced", have)
-                have = None
+                if accepted_now:
+                    # The operator accepted its cost: the simulated patch gives way to an enforced one.
+                    if have.action_id:
+                        await self._revoke_action(have.action_id, "its cost was accepted: it is installed again, to be enforced", have)
+                    have = None
+                    again = "accepted" if name in run.found_costs else ""
+                else:
+                    again = "held"
             before = have
             try:
-                run.installed[name] = now = await self._install(want, previous=have)
+                run.installed[name] = now = await self._install(want, previous=have, again=again)
             finally:
                 run.replacing.discard(name)  # the record holds what stands now: the revision, or the defence as it was
             if now is not before:
@@ -653,6 +708,7 @@ class LoopApplier:
                 "these patches deny requests reported as legitimate use: " + ", ".join(sorted(overblocked)) if overblocked else ""]))
             if run.round >= cfg.max_rounds:
                 run.notes.append(f"After {run.round} round(s) of validation {what}.")
+                await self._hold_back(run, overblocked)
                 return
             log.warning("validation round %d: %s; the team revises", run.round, what)
             self._checkpoint(phase="revise")
@@ -663,6 +719,7 @@ class LoopApplier:
             self._checkpoint(phase="install")
             if not run.result.changed and not run.result.removed:
                 run.notes.append(f"The revision after validation round {run.round} changed no defence that the validation called to be revised.")
+                await self._hold_back(run, overblocked)
                 return
             async with self._kept_alive(run):  # as for the first installation: what is in force stays so meanwhile
                 await self._bring_up(run)
@@ -695,6 +752,7 @@ class LoopApplier:
             installed={name: self._snapshot(inst) for name, inst in run.installed.items()},
             validations={finding: list(items) for finding, items in run.validations.items() if items},
             pending=list(run.pending) if run.pending is not None else None, accepted_costs=sorted(run.accepted_costs),
+            found_costs={name: list(items) for name, items in run.found_costs.items()},
             notes=list(run.notes), failure=failure,
         ).save(self.runs_dir)
 
@@ -788,8 +846,11 @@ class LoopApplier:
 
     # ------------------------------------------------------------------ installing one defence
 
-    async def _install(self, accepted: Accepted, previous: Installed | None) -> Installed:
-        """Install a defence, or the revision of one that is installed (`previous`).
+    async def _install(self, accepted: Accepted, previous: Installed | None, again: str = "") -> Installed:
+        """Install a defence, or the revision of one that is installed (`previous`). `again` names a second
+        installation of the same revision (`held`: taken off for what it was found to deny; `accepted`: put back
+        once the operator accepted that): its actions are new ones, not the first installation's, which Sentry
+        would otherwise hand back for the same idempotency key.
 
         Returns the defence as it now stands on Sentry. A revision that cannot be put in place
         leaves the installed defence exactly as it was, and that is what is returned, with the
@@ -825,7 +886,7 @@ class LoopApplier:
                 return await self._not_installed(inst, previous, REJECTED)
             # Simulate first: Sentry admits the action under the grant and the gateway takes the
             # policy, and no traffic changes. It is an install check, not a soak.
-            simulated = await asyncio.to_thread(self._create_action, spec, inst.preview_id, "simulate", f"r{spec.revision}-sim", None)
+            simulated = await asyncio.to_thread(self._create_action, spec, inst.preview_id, "simulate", f"r{spec.revision}-sim" + (f"-{again}" if again else ""), None)
             simulated_id = str(simulated["action_id"])
             if await self._wait_applied(simulated_id) is None:
                 await self._revoke_action(simulated_id, "the gateway did not take the simulated policy", inst)
@@ -841,7 +902,7 @@ class LoopApplier:
             if not self._costs_accepted(spec):
                 # Enforcing it denies legitimate requests, as its own defence says. That is the
                 # operator's decision: until it is made, the patch denies nothing.
-                costs = "; ".join(cost.denies for cost in spec.availability_costs)
+                costs = "; ".join([cost.denies for cost in spec.availability_costs] + [item["denies"] for item in self._found_costs(spec.name)])
                 # The patch in force may be the one that denies them: it was installed before anyone knew, and the red
                 # team then saw it deny legitimate use. It is in the place of a patch that said so from the start.
                 denies_now = self._overblocking(self.run, [previous]) if previous is not None and previous.state == ENFORCED else []
@@ -876,7 +937,7 @@ class LoopApplier:
             # simulated, which can take long, it was kept in force as every patch is, and may have been renewed.
             async with self._taking_over(previous):
                 in_force = previous.action_id if previous is not None and previous.mode == "enforce" and previous.action_id else ""
-                enforced_id = await self._enforce(spec, inst, renews=in_force or simulated_id)
+                enforced_id = await self._enforce(spec, inst, renews=in_force or simulated_id, again=again)
                 # From here the new action exists on Sentry. It is recorded at once, so that whatever
                 # happens next the receipt names what is in force.
                 replaced = True
@@ -930,7 +991,7 @@ class LoopApplier:
         if previous is None:
             inst.state = state
             return inst
-        if inst.rule_id:
+        if inst.rule_id and inst.rule_id != previous.rule_id:  # a second installation of the same revision shares its rule
             await self._revoke_rule(inst.rule_id, f"revision {inst.spec.revision} of {inst.spec.name} was not installed", previous)
         previous.notes.append(f"Revision {inst.spec.revision} was not installed, and the defence stands as it was: " + " ".join(inst.notes))
         return previous
@@ -981,9 +1042,9 @@ class LoopApplier:
             return None
         return preview
 
-    async def _enforce(self, spec: DefenseSpec, inst: Installed, *, renews: str) -> str:
+    async def _enforce(self, spec: DefenseSpec, inst: Installed, *, renews: str, again: str = "") -> str:
         """Create the enforced action as the renewal of `renews`. Returns its id."""
-        suffix = f"r{spec.revision}-enf"
+        suffix = f"r{spec.revision}-enf" + (f"-{again}" if again else "")
         try:
             action = await asyncio.to_thread(self._create_action, spec, inst.preview_id, "enforce", suffix, renews)
         except SentryError as err:
@@ -1478,9 +1539,13 @@ class LoopApplier:
             if inst.state != ENFORCED or not samples:
                 continue
             agreed = bool(inst.spec.availability_costs) and self._costs_accepted(inst.spec)
+            # A cost found out and then accepted is accepted as the requests it was found with stand.
+            found = [HTTPExchange.from_dict(item["exchange"]) for item in run.found_costs.get(inst.spec.name, ())] if self._costs_accepted(inst.spec) else []
             # The requests the defence declared as its cost are put to the patch beside the reported ones: how the
             # patch denies each of them is what the operator accepted.
-            costs = [declared[label].sample(f"cost:{n}") for n, label in enumerate(sorted(inst.spec.cost_samples())) if label in declared] if agreed else []
+            costs = ([declared[label].sample(f"cost:{n}") for n, label in enumerate(sorted(inst.spec.cost_samples())) if label in declared] if agreed else []) \
+                + [exchange.sample(f"cost:found:{n}") for n, exchange in enumerate(found)]
+            agreed = agreed or bool(found)
             try:
                 denials = await self._denials(inst.spec.virtual_patch.predicate, samples + costs)
             except Exception:  # noqa: BLE001  not knowing which patch denied it is said, not guessed
@@ -1675,7 +1740,8 @@ class LoopApplier:
         """What is the operator's to decide in this run: each defence whose patch, or whose accepted
         revision, waits for its cost to be accepted, with what it costs and the command that accepts it."""
         return [{"defense": inst.spec.name, "findings": list(inst.spec.finding_ids),
-                 "costs": [cost.to_dict() for cost in inst.spec.availability_costs] if inst.awaiting_operator else list(inst.held_back),
+                 "costs": [cost.to_dict() for cost in inst.spec.availability_costs] + self._found_costs(inst.spec.name) if inst.awaiting_operator
+                 else list(inst.held_back),
                  "accept": f"drost-loop accept --run {self.run_id} --defense {inst.spec.name}"}
                 for inst in self.run.installed.values() if inst.awaiting_operator or inst.held_back]
 
@@ -1804,7 +1870,8 @@ class LoopApplier:
             if state == STATE_ABORTED and (inst.action_id or inst.rule_id):
                 notes.append(f"Still on Sentry for this defence: action {inst.action_id or 'none'} ({inst.mode or 'no mode'}), "
                              f"detection rule {inst.rule_id or 'none'}.")
-        costs = tuple(cost.to_dict() | {"defense": item.spec.name} for item in covering for cost in item.spec.availability_costs)
+        costs = tuple(cost.to_dict() | {"defense": item.spec.name} for item in covering for cost in item.spec.availability_costs) \
+            + tuple(cost | {"defense": item.spec.name} for item in covering for cost in self._found_costs(item.spec.name))
         return VerificationReceipt(
             final_state=state, defense_id=spec.defense_id, defense_name=spec.name, defense_revision=spec.revision,
             defense_finding_ids=spec.finding_ids, group_ids=spec.group_ids, patchability_class=spec.patchability_class,
