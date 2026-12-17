@@ -167,6 +167,7 @@ class StandIn:
         # with how many are left: so that time can pass while an installation waits.
         self.refuse_previews_of: dict[str, Any] | None = None
         self.on_refused: Any = None
+        self.refuse_revocations = 0  # this many of the next revocations of an action fail, as when Sentry cannot be reached
         self.lifetime: int | None = None  # seconds an action lasts, when shorter than it asked for
         self.platform_matcher: str | None = None  # the body matcher it claims, when not the one it decides with
         self.ahead = {"seconds": 0}  # how far its clock is ahead, for a test in which time passes
@@ -359,6 +360,9 @@ class StandIn:
                 return error(404, "not_found", "no such action")
             if action["state"] not in ACTIVE:
                 return error(409, "action_state_conflict", f"action is {action['state']}")
+            if self.refuse_revocations > 0:
+                self.refuse_revocations -= 1
+                return error(503, "unavailable", "the platform cannot take the revocation now")
             action["state"] = "revoked"
             self.events.append(("action.revoked", action["action_id"]))
             return 200, action

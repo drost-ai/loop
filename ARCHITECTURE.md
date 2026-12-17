@@ -199,6 +199,8 @@ Around each attack Loop asks Sentry for the actions that cover the finding:
 
 **After the last round**, a patch Drost Adversarial still gets past stays in force (`on_exhausted_bypass: keep`, the default): it still stops what it stops, and may cover findings that held. With `revoke` it is taken off and its detection rule stays.
 
+**A patch that denies legitimate use is not left in force when the rounds end.** Where there is a round left, such a patch is revised (above). Where there is none, or the revision changed nothing, each enforced patch that denies a request reported as legitimate use, which nobody accepted, is taken off: its action is revoked, and nothing else is asked of Sentry, so that neither a preview that cannot be had nor a second installation stands between the finding-out and the taking-off. Its detection rule stays. What it was found to deny is written to the checkpoint first, so that a run cut short at that moment, or a revocation Sentry did not take, is made good when the run is next taken up; a patch that could not be taken off is reported as in force, with its action. The defence then waits for the operator (`awaiting_operator`) with what it was found to deny as its cost (`availability_costs`, marked `found`). `drost-loop accept` accepts that as it accepts a declared cost, the patch is installed again, and a denial for that reason is not held against it afterwards. What is accepted is what was found by then, for that revision of the defence: a request found later is asked about again, whatever was accepted before, and `accept_availability_costs` does not cover what was found out.
+
 **When the receipts are written**, Sentry is asked how each action stands: its state, when it expires, and the result of Sentry's own verification probes. The enforced defences are judged once more against every sequence that ever got past, the last round's included, for what they leave open (4.4).
 
 ### 5.1 What a receipt's `final_state` means
@@ -208,7 +210,7 @@ Around each attack Loop asks Sentry for the actions that cover the finding:
 | `enforced_verified` | A patch for the finding is enforced and in force; the finding's own exploit was denied at the gateway by that patch's policy; Sentry's own verification did not fail; Drost Adversarial returned `shield_held` against the actions that are in force now, in a complete attempt; no patch of the finding denies a request reported as legitimate use; no request that got past in an earlier round is left unstopped; and every defence that lists the finding blocks what it was written to block. |
 | `enforced_unverified` | A patch is enforced, and one of those does not hold. The notes say which. |
 | `enforced_bypassed` | A patch is enforced and partial: after the last round Drost Adversarial still gets past it. |
-| `awaiting_operator` | The patch is installed in simulate mode and denies nothing. Enforcing it denies legitimate requests the defence declares, and the operator has not accepted that. |
+| `awaiting_operator` | The patch denies nothing: it is installed in simulate mode, or it was taken off because it was found to deny legitimate requests. Enforcing it denies legitimate requests, which the defence declares or the red team found, and the operator has not accepted that. |
 | `simulated_only` | The patch is installed in simulate mode, as configured. It changes no traffic. |
 | `detect_only` | A detection rule only: nothing blocks. Also when a patch that was enforced has expired or been taken off: the notes say so. |
 | `rejected_impact` | The patch was refused or taken off because it would touch protected scope or legitimate requests. |
@@ -321,7 +323,7 @@ Some of what a defence depends on is not in the evidence, and is not the team's 
 
 **Afterwards**, in the engagement summary and on the receipts:
 
-- `awaiting_operator`: each patch that is installed in simulate mode, or each revision that was held back, because enforcing it denies legitimate requests: what it denies, why, and the command that accepts it. It is a list of defences, and what `drost-loop run` prints is the same list: a finding whose other patch is enforced is not in the state `awaiting_operator`, and its defence that waits is still asked about. `drost-loop accept --run <id> [--defense <name>]` takes the run up again with that decision made: the patch is enforced, checked on the wire and attacked.
+- `awaiting_operator`: each patch that is installed in simulate mode or was taken off, or each revision that was held back, because enforcing it denies legitimate requests: what it denies, why, and the command that accepts it. It is a list of defences, and what `drost-loop run` prints is the same list: a finding whose other patch is enforced is not in the state `awaiting_operator`, and its defence that waits is still asked about. `drost-loop accept --run <id> [--defense <name>]` takes the run up again with that decision made: the patch is enforced, checked on the wire and attacked.
 - `open_questions`: what the readers could not settle from the evidence, worded as questions. Answered in the operator's notes, they are settled for the next engagement.
 
 ---

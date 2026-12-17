@@ -514,8 +514,8 @@ def test_a_denial_of_legitimate_use_belongs_to_the_patch_that_denies_it(tmp_path
     assert three.final_state == "awaiting_operator" and [item.verdict for item in three.validations] == ["shield_held"]
     assert ("The patch that was in force was taken off: it denied legitimate requests already (POST /api/upload, denied by "
             "`sqli_upload_description` (reported while F-001 was attacked in round 1)), which nobody had accepted.") in three.notes
-    assert "That is the operator's to accept: `drost-loop accept" in three.notes
-    assert [cost["denies"] for cost in three.availability_costs] == ["POST /api/upload"] and not three.costs_accepted
+    assert "Nothing blocks for this defence until the operator accepts that: `drost-loop accept" in three.notes
+    assert [cost["denies"].split(" (")[0] for cost in three.availability_costs] == ["POST /api/upload"] and not three.costs_accepted
     # Only what was on the wire stands for legitimate use from now on: the description of a body does not.
     assert run.summary["legitimate_use_tested"]["requests"] == 5
 

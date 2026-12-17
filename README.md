@@ -72,7 +72,7 @@ A state says only what was observed. Anything less than the full chain of eviden
 | `enforced_verified` | The patch is in force. The finding's own exploit was denied at the gateway by that patch's policy. Sentry's own probes agree. The red team attacked the very actions that are in force and could not get past. Nothing that got past in an earlier round is left unstopped, and the patch denies no request reported as legitimate. |
 | `enforced_unverified` | The patch is in force and one link of that chain is missing. The notes say which. |
 | `enforced_bypassed` | The patch is in force and partial: the red team still gets past it. It stays, because it still stops what it stops. |
-| `awaiting_operator` | The patch is installed in simulate mode and denies nothing. Enforcing it would deny legitimate requests, which the receipt names, and that is your decision. |
+| `awaiting_operator` | The patch denies nothing: it is in simulate mode, or it was taken off when it was found to deny legitimate requests. Enforcing it would deny them, the receipt names them, and that is your decision. |
 | `detect_only` | A detection rule and no block: the flaw looks the same on the wire as legitimate use. |
 | `not_addressed` | No defence passed the check. The receipt gives the reason. |
 
@@ -94,7 +94,7 @@ Beside the state, a receipt carries what the state does not say: every defence t
 
 - A declared cost must name a real request that shows it. A cost in words alone is refused.
 - A patch that closes a whole route is held to what the gateway has seen answered on that route.
-- A patch found to deny legitimate use after it went in is taken off until you accept it.
+- A patch found to deny legitimate use after it went in is taken off until you accept it, in the last round as in any other, and by nothing more than revoking it. Accepting is of what you were shown: a cost found later is asked about again.
 - A request the red team reports as legitimate use that was denied is traced to the patch that denies it.
 
 **Nothing is left half done.** A revision replaces the installed patch as the next revision of one policy, so there is no moment without a patch. Patches are renewed while a run validates, revises or installs. Every step is checkpointed, and `drost-loop run --resume` takes a run up from what it had decided and from what the gateway says is installed.

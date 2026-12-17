@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from drost_loop import variants
+from drost_loop import previews, variants
 from drost_loop.contracts import HTTPExchange
 
 from .helpers import StandIn, shop_bundle
@@ -136,15 +136,16 @@ def test_a_patch_that_denies_legitimate_use_is_revised_though_nothing_got_past(t
 def test_a_patch_that_still_denies_legitimate_use_is_taken_off_when_no_revision_changes_it(tmp_path: Path, sentry_match_bin: str) -> None:
     """The red team saw the patch deny ordinary requests, and the revision changed nothing. The patch
     was then left in force, denying them, with a receipt that said so: an outage nobody agreed to.
-    It goes back to simulate mode and waits for the operator, with what it was found to deny as its cost."""
+    It is taken off and waits for the operator, with what it was found to deny as its cost."""
     run, standin = engage(tmp_path, sentry_match_bin, ("F-001",), first={"defenses/sqli_items_sort.json": SHAPED}, verifier=reporting(LISTED))
     receipt = run.receipts["F-001"]
     assert not standin.enforced() and receipt.final_state == "awaiting_operator" and receipt.defense_revision == 1, receipt.notes
     assert ("The patch that was in force was taken off: it denied legitimate requests already (GET /api/items, denied by `sqli_items_sort` "
             "(reported while F-001 was attacked in round 1)), which nobody had accepted.") in receipt.notes
     assert "The revision after validation round 1 changed no defence that the validation called to be revised." in run.summary["notes"]
-    assert [(cost["defense"], cost["denies"]) for cost in receipt.availability_costs] == [("sqli_items_sort", "GET /api/items")]
-    assert receipt.costs_accepted is False
+    assert [(cost["defense"], cost["denies"], cost["accepted"]) for cost in receipt.availability_costs] == [
+        ("sqli_items_sort", "GET /api/items?sort=price_desc,name", False)]
+    assert receipt.costs_accepted is False and receipt.action_id == "" and receipt.detection_rule_id  # the rule stays, and nothing denies
 
 
 def test_a_patch_found_to_deny_legitimate_use_in_the_last_round_waits_for_the_operator(tmp_path: Path, sentry_match_bin: str) -> None:
@@ -162,9 +163,15 @@ def test_a_patch_found_to_deny_legitimate_use_in_the_last_round_waits_for_the_op
         receipt = waiting.receipts["F-001"]
         assert not standin.enforced() and receipt.final_state == "awaiting_operator", receipt.notes
         assert "After 1 round(s) of validation these patches deny requests reported as legitimate use: sqli_items_sort." in waiting.summary["notes"]
-        assert "The patch is installed in simulate mode and denies nothing. Enforcing it denies legitimate requests: GET /api/items" in receipt.notes
+        assert ("The patch that was in force was taken off: it denied legitimate requests already (GET /api/items, denied by `sqli_items_sort` "
+                "(reported while F-001 was attacked in round 1)), which nobody had accepted. Nothing blocks for this defence until the operator "
+                f"accepts that: `drost-loop accept --run {waiting.run_id} --defense sqli_items_sort`.") in receipt.notes
         assert [(item["defense"], [cost["denies"] for cost in item["costs"]]) for item in waiting.summary["awaiting_operator"]] == [
-            ("sqli_items_sort", ["GET /api/items"])]
+            ("sqli_items_sort", ["GET /api/items?sort=price_desc,name"])]
+        # Taken up again without the operator's word, it stays off.
+        again = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=waiting.run_id, programs=team, shape=ONE_READER, max_rounds=1,
+                               verifier=lambda proof, round_, spec: reporting(LISTED, rounds=(1,))(proof, round_, spec, standin.url))
+        assert not standin.enforced() and again.receipts["F-001"].final_state == "awaiting_operator"
 
         run = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=waiting.run_id, accept=("sqli_items_sort",), programs=team,
                              shape=ONE_READER, max_rounds=1,
@@ -172,6 +179,85 @@ def test_a_patch_found_to_deny_legitimate_use_in_the_last_round_waits_for_the_op
         receipt = run.receipts["F-001"]
         assert len(standin.enforced()) == 1 and receipt.final_state == "enforced_verified" and receipt.costs_accepted is True, receipt.notes
         assert receipt.validations[-1].legitimate_denials[0].accepted == ("sqli_items_sort@1",)
+
+
+def test_a_patch_found_to_deny_legitimate_use_is_taken_off_though_sentry_has_no_preview_to_give(
+        tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Taking a patch off asks nothing of Sentry but to revoke its action. It was done by installing
+    the patch again in simulate mode, which needs a preview: and in an hour in which Sentry has none
+    to give, as at the end of a long run, the patch that denies legitimate use stayed in force."""
+    with StandIn(sentry_match_bin) as standin:
+        def verifier(proof, round_, spec):
+            # From here on Sentry has no preview to give, and the one the patch went in under has run out.
+            standin.refuse_previews_of, standin.refuse_previews = spec.virtual_patch.predicate, 10 ** 6
+            monkeypatch.setattr(previews, "VALIDITY_MARGIN_SECONDS", 10 ** 6)
+            return reporting(LISTED, rounds=(1,))(proof, round_, spec, standin.url)
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-001"), shape=ONE_READER, max_rounds=1,
+                             programs=small_team(("F-001",), {"defenses/sqli_items_sort.json": SHAPED}), verifier=verifier, preview_wait_seconds=0)
+        assert not standin.enforced(), run.receipts["F-001"].notes
+    assert run.receipts["F-001"].final_state == "awaiting_operator"
+
+
+def test_a_patch_sentry_would_not_take_off_is_said_to_be_in_force_and_taken_off_when_the_run_is_taken_up(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The revocation fails. The patch is in force and denies legitimate use, and the receipt says
+    exactly that, with the action by its id: it does not say the patch is off. What the patch was
+    found to deny is on record, so the next time the run is taken up the patch is taken off."""
+    with StandIn(sentry_match_bin) as standin:
+        team = small_team(("F-001",), {"defenses/sqli_items_sort.json": SHAPED})
+
+        def verifier(proof, round_, spec):
+            standin.refuse_revocations = 1
+            return reporting(LISTED, rounds=(1,))(proof, round_, spec, standin.url)
+
+        run = run_engagement(tmp_path, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-001"), shape=ONE_READER, max_rounds=1,
+                             programs=team, verifier=verifier)
+        receipt = run.receipts["F-001"]
+        (still,) = standin.enforced()
+        assert receipt.final_state == "enforced_unverified" and receipt.action_id == still["action_id"], receipt.notes
+        assert f"could not be taken off (SentryError: 503 unavailable: the platform cannot take the revocation now): action {still['action_id']} is still in force" in receipt.notes
+        again = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=run.run_id, shape=ONE_READER, max_rounds=1, programs=team,
+                               verifier=lambda proof, round_, spec: reporting(LISTED, rounds=(1,))(proof, round_, spec, standin.url))
+        assert not standin.enforced() and again.receipts["F-001"].final_state == "awaiting_operator", again.receipts["F-001"].notes
+
+
+def test_a_cost_found_on_a_patch_whose_declared_cost_was_accepted_is_asked_about_again(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The operator accepted what a defence declared. Its patch is then found to deny legitimate use
+    in another way, which nobody was shown. What the operator said of the declared cost is not said
+    of that: the patch is taken off and waits again. Accepted in its turn, it goes back in, as new
+    actions each time, and a denial of that kind is not held against it again."""
+    two = {**UPLOAD_ROUTE, "body": {**UPLOAD_LITERAL["body"], "literals": [{"text": "pg_sleep", "ascii_case_insensitive": True},
+                                                                            {"text": "waitfor delay", "ascii_case_insensitive": True}]}}
+    with StandIn(sentry_match_bin) as standin:
+        control = only(shop_bundle(standin.url), "F-003").finding("F-003").benign_controls[0]
+
+    def described(words: str) -> HTTPExchange:
+        return dataclasses.replace(control, body_base64=base64.b64encode(base64.b64decode(control.body_base64).replace(b"sunset at the beach", words.encode())).decode())
+
+    shown, other = described("notes on pg_sleep in tests"), described("why waitfor delay is slow")
+    files = {"defenses/sqli_upload_description.json": defence(
+        "sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, two,
+        costs=[*UPLOAD_COST, {"denies": "a description that names pg_sleep", "reason": "the text is the attack's", "samples": ["operator:0", "operator-large:0"]}])}
+    with StandIn(sentry_match_bin) as standin:
+        team = small_team(("F-003",), files)
+
+        def go(**more):
+            return run_engagement(tmp_path, standin, sentry_match_bin, more.pop("bundle", None), shape=ONE_READER, programs=team, operator_benign=(shown,),
+                                  max_rounds=1, verifier=lambda p, round_, spec: reporting(other, finding="F-003")(p, round_, spec, standin.url), **more)
+
+        declared = go(bundle=only(shop_bundle(standin.url), "F-003"))
+        assert declared.receipts["F-003"].final_state == "awaiting_operator" and not standin.enforced()
+        found = go(resume=declared.run_id, accept=("sqli_upload_description",))
+        receipt = found.receipts["F-003"]
+        assert not standin.enforced() and receipt.final_state == "awaiting_operator", receipt.notes
+        (cost,) = [cost for cost in receipt.availability_costs if cost.get("found")]
+        assert cost["denies"] == f"POST /api/upload (multipart/form-data, {len(other.body_bytes())} byte(s))" and cost["accepted"] is False
+        assert receipt.costs_accepted is False
+        accepted = go(resume=declared.run_id, accept=("sqli_upload_description",))
+        receipt = accepted.receipts["F-003"]
+        assert len(standin.enforced()) == 1 and receipt.final_state == "enforced_verified" and receipt.costs_accepted is True, receipt.notes
+        assert receipt.validations[-1].legitimate_denials[0].accepted == ("sqli_upload_description@1",)
+        assert [cost["accepted"] for cost in receipt.availability_costs if cost.get("found")] == [True]
 
 
 def test_a_patch_given_up_because_it_denies_legitimate_use_is_taken_off(tmp_path: Path, sentry_match_bin: str) -> None:
