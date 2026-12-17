@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://loop.drost.ai/schemas/job-request.v1.json",
+  "title": "Job request",
+  "type": "object",
+  "description": "drost.loop.job-request.v1: what Loop asks a red team to do. The body of a sealed envelope. A red team ignores a field it does not know.",
+  "required": [
+    "action"
+  ],
+  "properties": {
+    "action": {
+      "enum": [
+        "run_discovery",
+        "run_bypass_verification",
+        "extract_existing_attempt"
+      ]
+    },
+    "max_duration_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The longest the attack may run. 0: the red team's own limit."
+    }
+  },
+  "oneOf": [
+    {
+      "title": "run_discovery",
+      "required": [
+        "target_id",
+        "target_url"
+      ],
+      "properties": {
+        "action": {
+          "const": "run_discovery"
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The target's name. The bundle that comes back carries it in `target_id`, and in every finding."
+        },
+        "target_url": {
+          "type": "string",
+          "pattern": "^https?://",
+          "description": "The address to attack: the one the application's clients use, which passes through the gateway. The request is the operator's authorization for this address and no other."
+        },
+        "scope_notes": {
+          "type": "string",
+          "description": "The scope of the authorization, in the operator's words."
+        },
+        "no_taste_checkpoints": {
+          "type": "boolean",
+          "description": "A hint for Drost Adversarial. Another red team ignores it."
+        },
+        "no_skill_checkpoints": {
+          "type": "boolean",
+          "description": "A hint for Drost Adversarial. Another red team ignores it."
+        }
+      }
+    },
+    {
+      "title": "run_bypass_verification",
+      "required": [
+        "finding",
+        "round"
+      ],
+      "properties": {
+        "action": {
+          "const": "run_bypass_verification"
+        },
+        "finding": {
+          "$ref": "findings-bundle.v1.json#/$defs/proof",
+          "description": "The finding to attack again, as the red team gave it."
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times this finding has now been attacked again, from 1."
+        },
+        "defense_summary": {
+          "type": "string",
+          "description": "What was installed, in words. It may be ignored."
+        }
+      }
+    },
+    {
+      "title": "extract_existing_attempt",
+      "required": [
+        "attempt_dir",
+        "target_id"
+      ],
+      "properties": {
+        "action": {
+          "const": "extract_existing_attempt"
+        },
+        "attempt_dir": {
+          "type": "string",
+          "description": "An engagement the red team has already run, named in the red team's own terms."
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  ]
+}

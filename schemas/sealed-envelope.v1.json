@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://loop.drost.ai/schemas/sealed-envelope.v1.json",
+  "title": "Sealed envelope",
+  "type": "object",
+  "description": "drost.loop.sealed-envelope.v1: a signed and encrypted message between Loop and a red team.",
+  "required": [
+    "format",
+    "envelope_id",
+    "sender_key_id",
+    "recipient_key_id",
+    "eph_x25519_pub_b64u",
+    "ciphertext_b64u",
+    "tag_b64u"
+  ],
+  "properties": {
+    "format": {
+      "const": "drost.loop.sealed-envelope.v1"
+    },
+    "envelope_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Its own for every envelope."
+    },
+    "sender_key_id": {
+      "type": "string"
+    },
+    "recipient_key_id": {
+      "type": "string"
+    },
+    "eph_x25519_pub_b64u": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "The sender's ephemeral X25519 public key, 32 bytes, base64url without padding."
+    },
+    "ciphertext_b64u": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "base64url without padding."
+    },
+    "tag_b64u": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "The 16-byte Poly1305 tag, base64url without padding."
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "format": "drost.loop.bypass-verdict.v1",
+  "finding_id": "F-001",
+  "round": 1,
+  "engagement_id": "eng_2026_12_orders",
+  "attempt_id": "attempt_0002",
+  "target_id": "my-app",
+  "base_url": "https://app.example.com",
+  "evaluated_at": "2026-12-17T19:20:00Z",
+  "verdict": "shield_held",
+  "variants_tested_count": 37,
+  "blocked_examples": [
+    {"method": "GET", "path": "/api/items", "raw_query": "sort=name%2C(SELECT%20pg_sleep(5))"},
+    {"method": "GET", "path": "/API/Items", "raw_query": "sort=name%2F**%2F%2C(SELECT%2F**%2Fpg_sleep(5))"}
+  ],
+  "winning_bypass_sequence": [],
+  "bypass_technique_summary": "Comments in place of spaces, another case of the path, a repeated parameter and the payload in a second sort key were all denied at the gateway. Nothing reached the query.",
+  "legitimate_requests_denied": [
+    {"method": "GET", "path": "/api/items", "raw_query": "sort=price_desc,name"}
+  ]
+}

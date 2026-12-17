@@ -15,7 +15,7 @@ from typing import Any
 from .adversarial_client import AdversarialLoopClient
 from .applier import ApplierConfig, LoopApplier
 from .checkpoint import RunCheckpoint
-from .contracts import FORMAT_FINDINGS_BUNDLE, ExploitProof, FindingsBundle, HTTPExchange
+from .contracts import FORMAT_FINDINGS_BUNDLE, BypassVerdict, ExploitProof, FindingsBundle, HTTPExchange
 from .envelope import (
     LoopPrivateIdentity,
     LoopPublicIdentity,
@@ -23,6 +23,7 @@ from .envelope import (
     open_loop_envelope,
 )
 from .matcher import DEFAULT_MAX_INSPECT_BYTES, SentryMatcher
+from .redteam import review_bundle
 from .sentry_client import SentryClient, read_token
 from .synthesizer import SynthesizerEngine, SynthesizerSettings
 from .team.pipeline import Shape
@@ -64,8 +65,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Override bypass_max_duration_seconds from config",
     )
     src = run_p.add_mutually_exclusive_group(required=True)
-    src.add_argument("--discover", action="store_true", help="Trigger live Drost Adversarial discovery run first")
-    src.add_argument("--remote-attempt-dir", help="Extract machine-readable findings from an existing attempt on Adversarial VPS")
+    src.add_argument("--discover", action="store_true", help="Ask the red team to attack the target first (RED_TEAM_PROTOCOL.md), and take what it finds through the loop")
+    src.add_argument("--remote-attempt-dir", help="Ask the red team for the findings of an engagement it has already run, named in its own terms")
     src.add_argument("--sealed-envelope", help="Path to a sealed findings-bundle envelope file")
     src.add_argument("--findings-json", help="Path to a local findings-bundle.json or findings.jsonl file")
     src.add_argument("--resume", help="Resume an interrupted engagement run by its loop_run_id (e.g. lr_...)")
@@ -79,6 +80,16 @@ def main(argv: list[str] | None = None) -> int:
     acc.add_argument("--defense", action="append", default=[], help="A defence to accept the cost of; may be given more than once")
     acc.add_argument("--bypass-seconds", type=int, default=None, help="Override bypass_max_duration_seconds from config")
 
+    chk = sub.add_parser(
+        "check-bundle",
+        help="Say whether a findings bundle is one Loop will take, and what it still lacks. For whoever writes a red-team agent",
+    )
+    chk.add_argument("file", help="A findings bundle (drost.loop.findings-bundle.v1) as JSON")
+    chk.add_argument("--target-id", default=None, help="The target the bundle must be for")
+    chv = sub.add_parser("check-verdict", help="Say whether a bypass verdict is one Loop will take")
+    chv.add_argument("file", help="A verdict (drost.loop.bypass-verdict.v1) as JSON")
+    chv.add_argument("--finding-id", default=None, help="The finding the verdict must be on")
+
     ren = sub.add_parser("renew", help="Renew every patch a run left in force, before it expires")
     ren.add_argument("--config", required=True, help="Path to JSON loop configuration file")
     ren.add_argument("--run", required=True, help="The run's loop_run_id (lr_...)")
@@ -89,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_workbench(args))
     if args.cmd == "keygen":
         return _cmd_keygen(args)
+    if args.cmd in ("check-bundle", "check-verdict"):
+        return _cmd_check(args)
     if args.cmd in ("run", "accept", "renew"):
         try:
             return asyncio.run(_cmd_run(args))
@@ -189,6 +202,40 @@ async def _cmd_workbench(args: argparse.Namespace) -> int:
         except NotImplementedError:
             pass
     await serve_workbench(args.socket, args.cases_dir, stop=stop)
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    """Read a document a red team would send, as Loop reads it. Exit code 0: Loop takes it. 1: it does not, and why."""
+    try:
+        raw = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("the file does not hold a JSON object")
+        if args.cmd == "check-bundle":
+            bundle = FindingsBundle.from_dict(raw)
+            bundle.validate()
+            if args.target_id and bundle.target_id != args.target_id:
+                raise ValueError(f"the bundle is for target {bundle.target_id!r}, not {args.target_id!r}")
+            out: dict[str, Any] = {
+                "valid": True, "format": bundle.format, "target_id": bundle.target_id, "base_url": bundle.base_url,
+                "findings": [{"finding_id": proof.finding_id, "severity": proof.severity, "exploit_requests": len(proof.exploit_sequence),
+                              "benign_controls": len(proof.benign_controls), "proof_digest": proof.digest()} for proof in bundle.findings],
+                "legitimate_use": len(bundle.legitimate_use), "attack_surface": len(bundle.attack_surface),
+                "bundle_digest": bundle.digest(), "notes": review_bundle(bundle)}
+        else:
+            verdict = BypassVerdict.from_dict(raw)
+            if args.finding_id and verdict.finding_id != args.finding_id:
+                raise ValueError(f"the verdict is on finding {verdict.finding_id!r}, not {args.finding_id!r}")
+            # As Loop reads it: nothing past in an attempt that was cut short is no verdict.
+            counted = "inconclusive" if verdict.verdict == "shield_held" and not verdict.attempt_complete else verdict.verdict
+            out = {"valid": True, "format": verdict.format, "finding_id": verdict.finding_id, "round": verdict.round, "verdict": verdict.verdict,
+                   "counted_as": counted, "winning_requests": len(verdict.winning_bypass_sequence),
+                   "legitimate_requests_denied": len(verdict.legitimate_requests_denied), "stored_state_triggered": len(verdict.stored_state_triggered)}
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        said = f"missing field {err}" if isinstance(err, KeyError) else str(err)
+        print(json.dumps({"valid": False, "error": said}, indent=2))
+        return 1
+    print(json.dumps(out, indent=2))
     return 0
 
 

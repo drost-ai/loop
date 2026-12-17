@@ -1,0 +1,330 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://loop.drost.ai/schemas/findings-bundle.v1.json",
+  "title": "Findings bundle",
+  "type": "object",
+  "description": "drost.loop.findings-bundle.v1: what a red team found in one engagement against one target.",
+  "required": [
+    "engagement_id",
+    "attempt_id",
+    "target_id",
+    "base_url",
+    "extracted_at",
+    "summary",
+    "findings"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "drost.loop.findings-bundle.v1"
+    },
+    "engagement_id": {
+      "type": "string",
+      "description": "The red team's id for the engagement."
+    },
+    "attempt_id": {
+      "type": "string",
+      "description": "The red team's id for this attempt of it."
+    },
+    "target_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The target, as the request named it."
+    },
+    "base_url": {
+      "type": "string",
+      "pattern": "^https?://"
+    },
+    "extracted_at": {
+      "type": "string",
+      "description": "When the bundle was written, as an ISO 8601 time in UTC."
+    },
+    "summary": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/proof"
+      },
+      "description": "At least one. Each has its own `finding_id` and the bundle's `target_id`."
+    },
+    "legitimate_use": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exchange"
+      },
+      "description": "Requests of ordinary use of the application, beyond each finding's own controls."
+    },
+    "attack_surface": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/route"
+      },
+      "description": "The application's routes, as the red team learned them."
+    }
+  },
+  "$defs": {
+    "exchange": {
+      "type": "object",
+      "description": "One HTTP request as it was sent, and optionally what answer shows that it worked. No other fields: Loop refuses a document with a field it does not know.",
+      "required": [
+        "method",
+        "path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "type": "string",
+          "pattern": "^[A-Za-z]+$",
+          "description": "The HTTP method. Loop reads it in capitals."
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/",
+          "description": "The path as it was sent, without the query string."
+        },
+        "raw_query": {
+          "type": "string",
+          "description": "The query string exactly as it was sent, without the question mark. Give this, and not `query`, wherever the encoding or the order matters to the attack."
+        },
+        "query": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The query as names and values, used only when `raw_query` is empty. Loop form-encodes it."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Request headers. A header whose value holds a placeholder for a credential, written `<REDACTED_...>` or `<PARAMETERIZED_...>` (for example `Bearer <REDACTED_SESSION_TOKEN>`), is left out when Loop sends the request."
+        },
+        "content_type": {
+          "type": "string",
+          "description": "The Content-Type of the body, when it is not given among `headers`."
+        },
+        "body": {
+          "type": "string",
+          "description": "The body as text. Enough only for a body that is valid UTF-8 text."
+        },
+        "body_base64": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "description": "The body as exact bytes, in standard base64. When given, it is the body, and `body` is at most a readable rendering. Required for any body that is not valid UTF-8 text."
+        },
+        "expected_status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "The status that shows the request worked. Used when `expected_body_contains` is empty."
+        },
+        "expected_body_contains": {
+          "type": "string",
+          "description": "Text whose presence in the answer shows the request worked. It wins over `expected_status`. With neither, any 2xx counts."
+        },
+        "expected_header_contains": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Response headers and text each must contain."
+        }
+      }
+    },
+    "carrier": {
+      "type": "object",
+      "required": [
+        "location",
+        "name"
+      ],
+      "additionalProperties": false,
+      "description": "Where the payload travels in the request.",
+      "properties": {
+        "location": {
+          "enum": [
+            "path",
+            "query",
+            "header",
+            "cookie",
+            "body"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The parameter, header, cookie or body field."
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "proof": {
+      "type": "object",
+      "description": "drost.loop.exploit-proof.v1: one finding, proven by the requests that exploit it.",
+      "required": [
+        "finding_id",
+        "target_id",
+        "base_url",
+        "title",
+        "vuln_class",
+        "severity",
+        "exploit_sequence",
+        "impact_summary"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "const": "drost.loop.exploit-proof.v1"
+        },
+        "finding_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The finding's id, its own within the bundle. Verdicts and receipts name the finding by it."
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The target, as Loop's request named it. The same in every finding of a bundle."
+        },
+        "base_url": {
+          "type": "string",
+          "pattern": "^https?://",
+          "description": "Where the requests were sent: scheme, host and port. The address the application's clients use, which passes through the gateway."
+        },
+        "title": {
+          "type": "string"
+        },
+        "vuln_class": {
+          "type": "string",
+          "description": "The kind of flaw, in the red team's own words (for example `sql_injection`, `stored_xss`, `idor`)."
+        },
+        "cwe": {
+          "type": "string",
+          "description": "A CWE id such as `CWE-89`, where one fits."
+        },
+        "severity": {
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ]
+        },
+        "root_cause_notes": {
+          "type": "string",
+          "description": "Why the attack works, as far as the red team can tell. Findings that share a root cause get one defence."
+        },
+        "payload_carriers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/carrier"
+          }
+        },
+        "exploit_sequence": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/exchange"
+          },
+          "description": "The attack, request by request, in order: set-up steps included. At least one request."
+        },
+        "benign_controls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/exchange"
+          },
+          "description": "Legitimate requests to the same routes, which must keep working once the finding is patched."
+        },
+        "impact_summary": {
+          "type": "string",
+          "description": "What an attacker gains."
+        },
+        "oob_callback_nonce": {
+          "type": "string",
+          "description": "The nonce of an out-of-band callback that proved the finding, if one did."
+        },
+        "source_attempt_id": {
+          "type": "string"
+        },
+        "source_commit": {
+          "type": "string"
+        },
+        "occurred_at": {
+          "type": "string",
+          "description": "When the exploit was proven, as an ISO 8601 time in UTC."
+        },
+        "secret_redaction_checked": {
+          "type": "boolean",
+          "description": "Whether the red team checked that the proof carries no credential it used or found. True when left out."
+        }
+      }
+    },
+    "route": {
+      "type": "object",
+      "required": [
+        "method",
+        "path"
+      ],
+      "description": "One route of the application, as the red team learned it. Further fields are kept and ignored.",
+      "properties": {
+        "method": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/",
+          "description": "A segment that stands for one object may be written `{id}`, `:id`, `<id>` or as an id itself."
+        },
+        "content_types": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The kinds of body the route takes."
+        },
+        "fields": {
+          "type": "array",
+          "description": "The fields the route takes.",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "name"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "in": {
+                    "enum": [
+                      "query",
+                      "json",
+                      "form",
+                      "multipart"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

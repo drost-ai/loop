@@ -257,6 +257,8 @@ All in [drost_loop/contracts.py](drost_loop/contracts.py) and [drost_loop/envelo
 
 ### 6.1 Shared with Drost Adversarial
 
+These are the documents of the [red-team protocol](RED_TEAM_PROTOCOL.md), which any red team may speak: the requests that start one, and the structure of what comes back. That document is the contract for an implementer, with a schema for each ([schemas/](schemas)). What follows is the same, in short.
+
 **`drost.loop.exploit-proof.v1` (`ExploitProof`)**: `finding_id`, `target_id`, `base_url`, `title`, `vuln_class`, `cwe`, `severity`, `root_cause_notes`, `payload_carriers` (`location`, `name`, `notes`), `exploit_sequence` and `benign_controls` (lists of HTTP exchanges), `impact_summary`, `oob_callback_nonce`, `source_attempt_id`, `source_commit`, `occurred_at`, `secret_redaction_checked`.
 
 An HTTP exchange is `method`, `path`, `raw_query` or a `query` map, `headers`, `content_type`, `body`, `expected_status`, `expected_body_contains`, `expected_header_contains`, and optionally **`body_base64`**: the request body as exact bytes in standard base64. A JSON string cannot hold a binary body. When `body_base64` is given it is the body, and `body` is at most a readable rendering. The field is left out when empty, so a proof that does not use it reads, writes and digests exactly as before. An emitter must give `body_base64` for any body that is not valid UTF-8 text: without it, the bytes Loop tests and replays are not the bytes of the attack.

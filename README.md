@@ -43,7 +43,7 @@ Drost Loop starts from the other end: a real exploit, proven against your applic
 ## What you get
 
 - **A patch made from the attack itself.** Each defence names one route and one field, and holds that field to a shape. It is built from the exact bytes of the request that got through, not from a catalogue of signatures.
-- **Proof instead of a promise.** After a patch goes in, [Drost Adversarial](#the-drost-platform) attacks the finding again. If it gets past, the team revises the patch and the attack is repeated. A verdict counts only if the patch was in force, unchanged, from before the attack to after it.
+- **Proof instead of a promise.** After a patch goes in, the red team attacks the finding again. If it gets past, the team revises the patch and the attack is repeated. A verdict counts only if the patch was in force, unchanged, from before the attack to after it.
 - **A receipt for every finding.** One sealed record, written with the SHA-256 of its content, that says what was observed: which request was denied by which policy, what the red team tried, what the patch costs legitimate use, what is known to be left open, and when it expires.
 - **No outage you did not agree to.** A patch is tested against your legitimate requests before it is enforced. One that can only close the hole by denying some of them says so, denies nothing, and waits for you.
 - **Protection that stays up while the work goes on.** Patches are replaced in one step, renewed while a run is in progress, and never taken off because an agent gave up on improving them.
@@ -53,7 +53,7 @@ Drost Loop starts from the other end: a real exploit, proven against your applic
 
 ## How it works
 
-1. **Prove.** Drost Adversarial finishes an engagement and sends a findings bundle: for each finding, the exact requests that exploit it and legitimate requests that must keep working. Bodies travel as exact bytes.
+1. **Prove.** A red team finishes an engagement and sends a findings bundle: for each finding, the exact requests that exploit it and legitimate requests that must keep working. Bodies travel as exact bytes.
 2. **Read.** Reader agents, blind to each other, each read the whole bundle and what the gateway knows of the target. Each writes one sourced row for every root cause, then they check each other's rows against the evidence. Code lays the rows side by side as a board. No model merges them.
 3. **Build.** Engineer agents claim the board's groups on a shared team board and build one detection rule and, where it is safe, one virtual patch for each root cause on each route it reaches. The last engineer tests the whole set.
 4. **Check.** Loop judges the result itself, outside the agents' workbench, with [Drost Sentry](https://github.com/drost-ai/sentry)'s own compiler and matcher. It tries each defence against the bundle's requests and against requests it derives from them: the attack hidden behind a large file or sent in another encoding, and the legitimate upload at a realistic size. A defence that does not pass is not installed.
@@ -129,7 +129,7 @@ A run needs four things. Loop checks for them and says in plain words what is mi
 |---|---|---|
 | A Drost Sentry in front of the application | Sentry enforces what Loop builds. The application is a target on it, and Loop acts as a principal that holds a standing grant on that target. | [Drost Sentry](https://github.com/drost-ai/sentry), and [what Loop needs of it](ARCHITECTURE.md#7-what-loop-needs-of-drost-sentry) |
 | That principal's token, in a file | Loop asks Sentry for everything under it. | `sentry_token_file`, readable by its owner only |
-| A findings bundle | The exploits to shield, and the legitimate requests that must keep working. Drost Adversarial writes one, and the format is an open contract. | [ARCHITECTURE.md](ARCHITECTURE.md#61-shared-with-drost-adversarial), section 6.1 |
+| A findings bundle | The exploits to shield, and the legitimate requests that must keep working. Any red team can write one: the structure is an open contract, and `drost-loop check-bundle` reads one as Loop does. | [RED_TEAM_PROTOCOL.md](RED_TEAM_PROTOCOL.md#part-2-how-findings-are-structured) |
 | A key for a model provider | The team of agents runs on it. | An environment variable, or `provider_api_key_file` |
 
 Docker with Compose runs the two containers.
@@ -147,7 +147,7 @@ The tests run the whole loop on the real [Tess Core](https://github.com/drost-ai
 
 ### 2. Generate identities for the transport
 
-Only for a run that talks to a Drost Adversarial controller. A run from a bundle in a file needs none.
+Only for a run that talks to a red team over the [red-team protocol](RED_TEAM_PROTOCOL.md). A run from a bundle in a file needs none.
 
 ```bash
 uv run drost-loop keygen --role customer --out-dir ./secrets
@@ -217,13 +217,29 @@ A run leaves under `state_dir`: `receipts/` (one sealed receipt per finding and 
 
 ---
 
+## Bring your own red team
+
+Loop does not care whose red team it works with. It asks for two things, and reads what comes back by a fixed structure: attack this application and say what you found, then attack this finding again and say whether the patch held. Any adversarial agent that answers those two requests can drive the loop.
+
+[RED_TEAM_PROTOCOL.md](RED_TEAM_PROTOCOL.md) is the contract: the three routes a red team serves, how findings and verdicts are structured, and the sealed envelope they travel in. With it come a JSON Schema for every document ([schemas/](schemas)), examples, and the red team's side as a small server that an agent stands behind as two functions ([drost_loop/redteam.py](drost_loop/redteam.py), [examples/red_team_agent.py](examples/red_team_agent.py)).
+
+```bash
+# Is this a bundle Loop takes, and what would make it worth more?
+drost-loop check-bundle findings-bundle.json --target-id my-app
+
+# How will Loop count this verdict?
+drost-loop check-verdict verdict.json
+```
+
+A verdict is only as good as the attack behind it. `shield_held` means a red team attacked the finding again in earnest and found no way past. A red team that only replays the proof says `inconclusive`, and the finding stays `enforced_unverified`.
+
 ## The Drost platform
 
 Three parts that close the loop together.
 
 | | Role |
 |---|---|
-| **Drost Adversarial** | The red team. Finds and proves flaws, and attacks every patch. |
+| **Drost Adversarial** | Drost's red team. Finds and proves flaws, and attacks every patch. Another red team takes its place by speaking the [same protocol](RED_TEAM_PROTOCOL.md). |
 | **Drost Loop** (this repository) | The engineering team. Turns proofs into defences and decides what may be installed. |
 | **[Drost Sentry](https://github.com/drost-ai/sentry)** | The gateway. Enforces patches under limits no agent can argue with, and verifies them with its own probes. |
 
@@ -232,6 +248,7 @@ Loop's team runs on [Tess Core](https://github.com/drost-ai/tess-core), an open-
 ## Documentation
 
 - [VISION.md](VISION.md): the product thesis, the taxonomy of what can and cannot be patched at the edge, and the safety invariants.
+- [RED_TEAM_PROTOCOL.md](RED_TEAM_PROTOCOL.md): how any red team is started, and how findings and verdicts are structured.
 - [ARCHITECTURE.md](ARCHITECTURE.md): component boundaries, the team, the check that decides, installation and validation, every receipt state, the contracts (`drost.loop.*`), and what Loop needs of Sentry, of the operator and of the red team.
 - [LICENSING.md](LICENSING.md): licence scope, trademark terms and third-party notices.
 

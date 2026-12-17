@@ -37,7 +37,11 @@ Issues = "https://github.com/drost-ai/loop/issues"
 drost-loop = "drost_loop.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8.0"]
+dev = [
+    "jsonschema>=4.21",
+    "pytest>=8.0",
+    "referencing>=0.35",
+]
 
 [tool.setuptools]
 license-files = ["LICENSE", "NOTICE", "LICENSING.md"]

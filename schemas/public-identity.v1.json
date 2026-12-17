@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://loop.drost.ai/schemas/public-identity.v1.json",
+  "title": "Public identity",
+  "type": "object",
+  "description": "drost.loop.public-identity.v1: the public half of one side's identity. Each side gives the other this file, out of band.",
+  "required": [
+    "format",
+    "key_id",
+    "role",
+    "ed25519_pub_b64u",
+    "x25519_pub_b64u",
+    "created_at"
+  ],
+  "properties": {
+    "format": {
+      "const": "drost.loop.public-identity.v1"
+    },
+    "key_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "role": {
+      "enum": [
+        "customer",
+        "adversarial"
+      ],
+      "description": "`customer`: Loop. `adversarial`: the red team."
+    },
+    "ed25519_pub_b64u": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "The Ed25519 public key that verifies this side's signatures: 32 raw bytes."
+    },
+    "x25519_pub_b64u": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "The X25519 public key messages to this side are sealed to: 32 raw bytes."
+    },
+    "created_at": {
+      "type": "string"
+    }
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "note": "A test vector for drost.loop.sealed-envelope.v1 (RED_TEAM_PROTOCOL.md, section 3). The keys are for this test only: never use them. An implementation that opens `envelope` as `recipient_private_identity`, checks it against `sender_public_identity` and gets `opened` is correct on the opening side.",
+  "sender_public_identity": {
+    "format": "drost.loop.public-identity.v1",
+    "key_id": "customer-test-vector",
+    "role": "customer",
+    "ed25519_pub_b64u": "HAFoSwUBkURAfJsFWVzlm3QcP6eOqQWkgCICz5PTGPU",
+    "x25519_pub_b64u": "SlavTMVnyXvDDf4hGsGMKQyk3sAPWMczyxfkrM9A9iA",
+    "created_at": "2026-12-17T16:22:32Z"
+  },
+  "recipient_private_identity": {
+    "format": "drost.loop.private-identity.v1",
+    "key_id": "adversarial-test-vector",
+    "role": "adversarial",
+    "ed25519_priv_b64u": "ob8MMHFh0ywVJjQZoRteUNDORAi6FmlhRa8yzoz9CPo",
+    "ed25519_pub_b64u": "0HlBVLyxm7Jzy5oe1vrqsRFEOSrItZGfx-VU5gjwZYA",
+    "x25519_priv_b64u": "kK7bDutJhyFN3iiZCsH37qbNJGQi3a5cIdkgMCpgb0o",
+    "x25519_pub_b64u": "ra52mW-7UFuoeqvaxaxLNnf_PJ6SPkIGP8cV7NqRHHM",
+    "created_at": "2026-12-17T16:22:32Z"
+  },
+  "envelope": {
+    "format": "drost.loop.sealed-envelope.v1",
+    "envelope_id": "env_test_vector_0001",
+    "sender_key_id": "customer-test-vector",
+    "recipient_key_id": "adversarial-test-vector",
+    "eph_x25519_pub_b64u": "jvoGW_7ZjSRnykil_N5ML-rjLC8w7vi-nwXdoQqxgQ0",
+    "ciphertext_b64u": "CyQLvdDCXBP8VIu0j6JH0iUxcLAmFFny75oyaXoATvjF5aFgDBp53kU4XVYbh3_5mnXsv0zE62DV8rtL1wka7ksVKFOMUn3D2yLfyIPJZsXvRD-qfwnLydhDnc2MH6OZDkc_rjZidqFqGin7UOWzTj5279sGhVWpDhEJ-Lt7Ij-kyzb7Mpffdd7OGM92p4nT0i3yT2kCgPb0neps62vTeiC7xJ2lqIgLpzJEb0Yql6mkWVb6JkvNaFgUyjHOs_Tu65FQwBbMF9VflEsr-8IH_CTKkQv-UOJ3csR_LqVwYxct4hj1BojeTgrngQdj6a9cQWS6hUUEZrqhtcTf8dEjZq4OD87pwaZap65HtL7fBbrLEUrwj857Q3RNwbHQ8OiYV_WuLurqfcmdfloiZ07beOyIiBnF_n_TrzWp-bvZMZcebnb_3DLtIBl-aiiVvkclreEzSPqhelL5T2eHJZwDQ37c_O2jBFL91ipsRa5PyOYtcgkyXgQ2y1Eyvl-iRvC3UE6N6yqvjDVmfbDGamNlU75EaYukyUYbo_4gNrm7vZo_nMUo4TBnXKQ-Ms8TyNXjYi8Xn6K1drBq4iSsbLS7O1jTDn7BplChPzq6dm3fl-GvUHNJg3PyNxYrmKisjItponhulTFK1xzfyjj9YxD2ZDSI9tomlCzkZKMM4QM4jr1gdA",
+    "tag_b64u": "3qFVeu4PsFTorhdlS1zIcw"
+  },
+  "signing_input_utf8": "drost.loop.sig.v1\ndrost.loop.job-request.v1\nenv_test_vector_0001\ncustomer-test-vector\nadversarial-test-vector\n2026-12-17T18:00:00Z\n{\"action\":\"run_discovery\",\"max_duration_seconds\":3600,\"scope_notes\":\"Authorized assessment of app.example.com. Ünïcode stays as it is.\",\"target_id\":\"my-app\",\"target_url\":\"https://app.example.com\"}",
+  "opened": {
+    "payload_type": "drost.loop.job-request.v1",
+    "envelope_id": "env_test_vector_0001",
+    "sender_key_id": "customer-test-vector",
+    "recipient_key_id": "adversarial-test-vector",
+    "issued_at": "2026-12-17T18:00:00Z",
+    "body": {
+      "action": "run_discovery",
+      "target_id": "my-app",
+      "target_url": "https://app.example.com",
+      "scope_notes": "Authorized assessment of app.example.com. Ünïcode stays as it is.",
+      "max_duration_seconds": 3600
+    },
+    "ed25519_sig_b64u": "fX8i8bEhQu8bRdrCodmvWsPojJlQWz78JKTsMcPL0iMmigI0lUGej17hen_v8ngP9odNfcuVGzGRODD7hyBfBg"
+  }
+}

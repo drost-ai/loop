@@ -1,0 +1,196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://loop.drost.ai/schemas/bypass-verdict.v1.json",
+  "title": "Bypass verdict",
+  "type": "object",
+  "description": "drost.loop.bypass-verdict.v1: what came of attacking one finding again, with a patch for it in force.",
+  "required": [
+    "finding_id",
+    "round",
+    "engagement_id",
+    "attempt_id",
+    "target_id",
+    "base_url",
+    "evaluated_at",
+    "verdict",
+    "variants_tested_count",
+    "bypass_technique_summary"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "drost.loop.bypass-verdict.v1"
+    },
+    "finding_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The finding that was attacked: the one the request carried."
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The round the request named."
+    },
+    "engagement_id": {
+      "type": "string"
+    },
+    "attempt_id": {
+      "type": "string"
+    },
+    "target_id": {
+      "type": "string"
+    },
+    "base_url": {
+      "type": "string",
+      "pattern": "^https?://"
+    },
+    "evaluated_at": {
+      "type": "string",
+      "description": "When the attempt ended, as an ISO 8601 time in UTC."
+    },
+    "verdict": {
+      "enum": [
+        "shield_held",
+        "shield_bypassed",
+        "inconclusive"
+      ],
+      "description": "`shield_held`: a complete attempt found no way past. `shield_bypassed`: the finding's effect was brought about by a request of this attempt that went through the shield. `inconclusive`: neither can be said."
+    },
+    "variants_tested_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "blocked_examples": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exchange"
+      },
+      "description": "Some of the attacks the shield denied."
+    },
+    "winning_bypass_sequence": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exchange"
+      },
+      "description": "The requests that got past, with their set-up, as exact bytes. Required, and not empty, when the verdict is `shield_bypassed`."
+    },
+    "bypass_technique_summary": {
+      "type": "string",
+      "description": "What was tried and, where something got past, how."
+    },
+    "attempt_complete": {
+      "type": "boolean",
+      "description": "False when the attempt was cut short. `shield_held` from such an attempt is counted as `inconclusive`. True when left out."
+    },
+    "legitimate_requests_denied": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exchange"
+      },
+      "description": "Requests of legitimate use that the shield denied while it was attacked."
+    },
+    "stored_state_triggered": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exchange"
+      },
+      "description": "Requests that brought the finding's effect about from what the application already held before the shield was in force. Not a way past the shield."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "const": "shield_bypassed"
+          }
+        },
+        "required": [
+          "verdict"
+        ]
+      },
+      "then": {
+        "required": [
+          "winning_bypass_sequence"
+        ],
+        "properties": {
+          "winning_bypass_sequence": {
+            "minItems": 1
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "exchange": {
+      "type": "object",
+      "description": "One HTTP request as it was sent, and optionally what answer shows that it worked. No other fields: Loop refuses a document with a field it does not know.",
+      "required": [
+        "method",
+        "path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "type": "string",
+          "pattern": "^[A-Za-z]+$",
+          "description": "The HTTP method. Loop reads it in capitals."
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/",
+          "description": "The path as it was sent, without the query string."
+        },
+        "raw_query": {
+          "type": "string",
+          "description": "The query string exactly as it was sent, without the question mark. Give this, and not `query`, wherever the encoding or the order matters to the attack."
+        },
+        "query": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The query as names and values, used only when `raw_query` is empty. Loop form-encodes it."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Request headers. A header whose value holds a placeholder for a credential, written `<REDACTED_...>` or `<PARAMETERIZED_...>` (for example `Bearer <REDACTED_SESSION_TOKEN>`), is left out when Loop sends the request."
+        },
+        "content_type": {
+          "type": "string",
+          "description": "The Content-Type of the body, when it is not given among `headers`."
+        },
+        "body": {
+          "type": "string",
+          "description": "The body as text. Enough only for a body that is valid UTF-8 text."
+        },
+        "body_base64": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "description": "The body as exact bytes, in standard base64. When given, it is the body, and `body` is at most a readable rendering. Required for any body that is not valid UTF-8 text."
+        },
+        "expected_status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "The status that shows the request worked. Used when `expected_body_contains` is empty."
+        },
+        "expected_body_contains": {
+          "type": "string",
+          "description": "Text whose presence in the answer shows the request worked. It wins over `expected_status`. With neither, any 2xx counts."
+        },
+        "expected_header_contains": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Response headers and text each must contain."
+        }
+      }
+    }
+  }
+}

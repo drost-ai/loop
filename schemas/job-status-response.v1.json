@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://loop.drost.ai/schemas/job-status-response.v1.json",
+  "title": "Job status response",
+  "type": "object",
+  "description": "drost.loop.job-status-response.v1: how a job stands, and what it found once it is done. The body of a sealed envelope.",
+  "required": [
+    "status"
+  ],
+  "properties": {
+    "job_id": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "description": "`completed` and `failed` end the job. Loop asks again on anything else (`queued`, `running`)."
+    },
+    "error": {
+      "type": "string",
+      "description": "Why the job failed, in words."
+    },
+    "findings_bundle": {
+      "$ref": "findings-bundle.v1.json",
+      "description": "The result of `run_discovery` or `extract_existing_attempt`, when `status` is `completed`."
+    },
+    "bypass_verdict": {
+      "$ref": "bypass-verdict.v1.json",
+      "description": "The result of `run_bypass_verification`, when `status` is `completed`."
+    }
+  }
+}
