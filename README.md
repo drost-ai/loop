@@ -58,7 +58,7 @@ Drost Loop starts from the other end: a real exploit, proven against your applic
 3. **Build.** Engineer agents claim the board's groups on a shared team board and build one detection rule and, where it is safe, one virtual patch for each root cause on each route it reaches. The last engineer tests the whole set.
 4. **Check.** Loop judges the result itself, outside the agents' workbench, with [Drost Sentry](https://github.com/drost-ai/sentry)'s own compiler and matcher. It tries each defence against the bundle's requests and against requests it derives from them: the attack hidden behind a large file or sent in another encoding, and the legitimate upload at a realistic size. A defence that does not pass is not installed.
 5. **Install.** Sentry applies the rule, then the patch in simulate mode, then promotes it to enforce. Loop replays the exploit through the gateway and requires the denial to come from that patch's own policy, which the gateway names in its answer.
-6. **Validate.** The red team attacks every finding again and returns a verdict for each. Where it gets past, the team revises, the revision replaces the patch in one step, and the attack is repeated, for as many rounds as you allow.
+6. **Validate.** The red team attacks the application again, with every patch in force, and returns a verdict for each finding. Where it gets past, the team revises, the revision replaces the patch in one step, and the attack is repeated, for as many rounds as you allow.
 7. **Report.** Each finding gets its receipt.
 
 ---
@@ -101,7 +101,7 @@ Beside the state, a receipt carries what the state does not say: every defence t
 
 **Two containers, one of them with nothing to steal.** Every command a model chooses and every file a model names runs in a `network_mode: none` workbench that holds no credentials. The synthesizer container holds the model credentials and the gateway token, and runs only Loop's own code.
 
-**Sealed transport.** Loop talks to the red team's controller over TLS 1.3 with mutual authentication, in `Ed25519`-signed envelopes sealed with ephemeral `X25519`, `HKDF-SHA256` and `ChaCha20-Poly1305`.
+**Sealed transport.** Loop talks to the red team over TLS 1.3, with mutual authentication where the red team asks for it, in `Ed25519`-signed envelopes sealed with ephemeral `X25519`, `HKDF-SHA256` and `ChaCha20-Poly1305`.
 
 **Honest about what an edge patch can do.** Flaws that can be told apart on the wire get a patch. Flaws that cannot, such as reading another user's record with a valid session, get a detection rule and no block. A finding the team could do nothing for is reported as such, with the reason.
 
@@ -164,7 +164,7 @@ Copy [examples/loop-config.example.json](examples/loop-config.example.json) into
 
 - `target_id`, `target_url`, `gateway_url` and `sentry_url`: the target as Sentry names it, the application's address, the gateway's address, and Sentry's API.
 - `sentry_token_file`: the token of Loop's principal on Sentry, as a path in the container (the example has `/run/loop-secrets/synthesizer.token`). The file must be readable by its owner only (`chmod 600`). `grant_id` may stay empty: Loop finds the target's active grant itself.
-- `adversarial_server_url`: set it to `""` for a run without a red-team controller. The example names one, and the certificates it needs with it.
+- `adversarial_server_url`: set it to `""` for a run without a red team. The example names one, and the certificates it needs with it.
 
 In the container Loop runs as uid 10001. On Linux the files of the secrets directory must be readable by that user: `sudo chown -R 10001:10001 /path/to/secrets`.
 
@@ -198,7 +198,7 @@ docker compose run --rm synthesizer \
 
 The image builds `sentry-match` from Sentry's repository (`--build-arg SENTRY_REF=<branch or tag>`, `main` by default), and the build fails if it lacks what Loop relies on. Build it from the Sentry you have deployed: a run stops if the target's Sentry decides bodies with another matcher than the image's.
 
-The synthesizer joins an existing Docker network, on which it reaches Sentry's API: the one named by `LOOP_SENTRY_NETWORK`, or `drost-sentry-api`. Where Sentry runs under Compose on the same host, name its network. Where Sentry's API is reached another way, an empty network will do: `docker network create drost-sentry-api`. Paired with a Drost Adversarial controller over mutual TLS, pass `--discover` (or `--remote-attempt-dir <dir>`) to run discovery first; every enforced patch is then attacked again. Without a controller, patches are installed and reported `enforced_unverified`.
+The synthesizer joins an existing Docker network, on which it reaches Sentry's API: the one named by `LOOP_SENTRY_NETWORK`, or `drost-sentry-api`. Where Sentry runs under Compose on the same host, name its network. Where Sentry's API is reached another way, an empty network will do: `docker network create drost-sentry-api`. Paired with a red team (`adversarial_server_url`), pass `--discover` to have it attack the application first, or `--remote-attempt-dir <dir>` for the findings of an engagement it has already run; every enforced patch is then attacked again. Without a red team, patches are installed and reported `enforced_unverified`.
 
 ### 5. Afterwards
 

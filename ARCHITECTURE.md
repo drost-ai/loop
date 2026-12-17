@@ -8,8 +8,8 @@ This document specifies the architecture, trust boundaries, the Synthesizer team
 
 ```mermaid
 flowchart LR
-    subgraph VALIDATION["Adversarial Validation Plane (Optional Remote or VPC Peer)"]
-        ADV["Validation Controller (mTLS :9443)"]
+    subgraph VALIDATION["Red Team (Optional; Remote or VPC Peer)"]
+        ADV["Red-Team Server (any that speaks the red-team protocol)"]
         PROOF["Findings & Bypass Verdicts"]
         ADV --> PROOF
     end
@@ -28,10 +28,10 @@ flowchart LR
         SYNTH -->|"Replays of the bundle's own requests"| GW
     end
 
-    SYNTH <-->|"TLS 1.3 mTLS + Sealed Envelopes (Ed25519 + X25519 + ChaCha20-Poly1305)"| ADV
+    SYNTH <-->|"TLS 1.3 + Sealed Envelopes (Ed25519 + X25519 + ChaCha20-Poly1305)"| ADV
 ```
 
-Drost Loop also runs standalone (`--findings-json` or `--sealed-envelope`) without a connection to a validation controller. Patches are then installed and reported `enforced_unverified`: nothing attacked them again.
+The red team is Drost Adversarial, or any other that speaks the [red-team protocol](RED_TEAM_PROTOCOL.md). Drost Loop also runs standalone (`--findings-json` or `--sealed-envelope`) without a red team. Patches are then installed and reported `enforced_unverified`: nothing attacked them again.
 
 ---
 
@@ -56,7 +56,7 @@ A finding is hostile data. Its paths, parameters, bodies and response excerpts c
 
 ## 3. The Synthesizer Team
 
-One engagement is worked by one team ([drost_loop/team/](drost_loop/team/)), in the shape of the board team of MECS Engineer: readers, their cross-check, a board, then engineers and a team board.
+One engagement is worked by one team ([drost_loop/team/](drost_loop/team/)): readers, their cross-check, a board, then engineers and a team board.
 
 ### 3.1 What the team is given
 
@@ -110,7 +110,7 @@ A revision changes only what the validation calls for. Loop compares the output 
 
 ## 4. The Check That Decides
 
-[team/checks.py](drost_loop/team/checks.py), with Sentry's own compiler and matcher ([matcher.py](drost_loop/matcher.py)), in the `synthesizer` container.
+The check is [team/checks.py](drost_loop/team/checks.py), run with Sentry's own compiler and matcher ([matcher.py](drost_loop/matcher.py)) in the `synthesizer` container.
 
 ### 4.1 What a defence is tried against
 
@@ -166,7 +166,7 @@ What it proves is bounded. It tests a defence against the requests above. It doe
 
 ## 5. Installation, Validation and Receipts
 
-[applier.py](drost_loop/applier.py). No model takes part.
+All of this is [applier.py](drost_loop/applier.py). No model takes part.
 
 **Before anything is installed**, every benign control of the bundle is replayed through the gateway, so that a control Sentry already blocks is not later blamed on a new patch.
 
@@ -179,25 +179,25 @@ What it proves is bounded. It tests a defence against the requests above. It doe
 5. Enforcement, as a renewal (`renews`) of the simulated action: the next revision of the same policy, in one step.
 6. A check on the wire. Every request of the covered findings' exploit sequences that the matcher says the patch matches is replayed and must be denied by this patch's own policy, at its current revision, or by the policy of another enforced defence of the same finding: a finding may need two patches that match the same request (a predicate has no OR between its clauses), and the gateway answers with the first policy that matches. The receipt then says which part of the finding's defence was not itself seen to deny. So is every request that got past in an earlier round and that the patch now matches. (A request no patch matches is not sent again: it would reach the application as an attack.) The gateway says which policy denied: its own answers carry `Sentry-Origin: sentry` and `Sentry-Decision: deny; policy=<id>; revision=<n>`. A 403 without them is the application's own and counts for nothing, and a deny by another policy is recorded as that. Every benign control is replayed; one that this patch's policy denies, that nothing denied before, and that is not an accepted cost, takes the patch off again (`rejected_impact`).
 
-**Validation.** For every finding with an enforced patch, Drost Adversarial is asked to attack it again (`run_bypass_verification`) and returns a `BypassVerdict`. Two things decide whether a finding is attacked now:
+**Validation.** The red team is asked to attack again every finding that has an enforced patch (`run_bypass_verification`, [RED_TEAM_PROTOCOL.md](RED_TEAM_PROTOCOL.md)). A round is one job. The findings that are ready are sent together, the red team attacks the whole target once with every patch in force, and a `BypassVerdict` comes back for each finding. `bypass_max_duration_seconds` is the limit of that one attack, however many findings it covers. A finding for which no verdict comes back is `not_validated`: never held. Two things decide whether a finding is attacked now:
 
 - A finding is not attacked while a patch that waits for the operator is the only one of its patches that stops some request of its proof that may cause its effect. The red team attacks a finding, not a patch: it would get past where that patch is not yet in force, which is known without asking, and the verdict would send the team to revise defences that have no fault. It is attacked when the operator has accepted the patch. Which requests may cause the effect: in a sequence that holds a request that is more than a plain read (4.4), the plain reads are where the red team looked for the effect, as when it reads back what it stored, and the others cause it; in a sequence of plain reads only, the flaw is that the route answers, and each is the attack. A patch that would stop only such a look, and is not in force, neither keeps its finding from being attacked nor from being verified: the attack is stopped where it goes in, by what is enforced, or not at all. The receipt says that the patch is not in force and why the finding is judged without it.
-- An attack that comes back with no answer at all (an error or a timeout on the red team's side) is asked for again, `validation_retries` times in the round. A finding that a round leaves without a verdict is attacked again in the next round, with what the revision changed.
+- An attack that comes back with no answer at all (an error or a timeout on the red team's side), or without a verdict for some finding, is asked for again for the findings left without one, `validation_retries` times in the round. A finding that a round leaves without a verdict is attacked again in the next round, with what the revision changed.
 
-Around each attack Loop asks Sentry for the actions that cover the finding:
+Around each attack Loop asks Sentry for the actions that cover each finding in it:
 
-- A patch that runs short while it is attacked is renewed under the attack (5.2). Before an attack a patch is renewed only if it would not last until the run next looks at it. Where nothing keeps patches alive (`keep_alive_seconds: 0`), a patch is renewed before an attack unless it would last the longest Loop waits for a verdict: the attack's own limit and the time the controller may take to extract a verdict from it.
+- A patch that runs short while it is attacked is renewed under the attack (5.2). Before an attack a patch is renewed only if it would not last until the run next looks at it. Where nothing keeps patches alive (`keep_alive_seconds: 0`), a patch is renewed before an attack unless it would last the longest Loop waits for a verdict: the attack's own limit and the time the red team may take to write up its verdicts.
 - A verdict counts only if the same patches were in force from before the attack to after it: the same defence revisions, on the action the attack began with or on one that renewed it. Otherwise it is `not_validated`: a bypass found while there was no patch is not a bypass of the patch, and a hold is not a hold.
 - A verdict reached against an action stands for the actions that renew it: a renewal is the same patch, with no moment between the two. It does not stand for a patch that was installed again after it had lapsed.
-- A verdict may list requests of legitimate use that the shield denied while the red team attacked (`legitimate_requests_denied`). Every patch of the run is in force at that moment, so Loop puts each request to the matcher under every enforced patch: the patch that denies it is the one the denial is about, whichever finding was being attacked, and the findings of that patch are not verified. A request that no patch of the run denies stays with the finding under attack. Two kinds of request are set aside, and said to be. One that cannot have been on the wire as it is recorded (a description where a multipart body should be, JSON that does not parse). And a request of a finding's own proof that an enforced patch was accepted as stopping: where the flaw is that a route answers at all, the attack is a plain request to it, and to deny it is what the patch is for. A request denied for the reason of a cost that a defence declared, and the operator accepted, is recorded as accepted and not held against the defence again. The same reason, and not the same bytes: a live request never has the multipart boundary, the wording or the object id of the sample the cost was declared with. The reason is how the patch comes to deny the request. Where it could not decide the request, the causes the matcher gives (too long to search, an encoding the clause has no rule for). Where it matches outright, the way its body clause matched: a clause matches when one of its literals occurs, or its pattern matches, or its conditions on fields hold, and each of those is put to the matcher alone. A request denied in a way that no declared request was denied is another cost, which nobody accepted, and is held against the defence. What was on the wire and is neither of these stands for legitimate use from then on: a later revision that denies it must say so, and the defence that denies it is revised (3.5).
+- A verdict may list requests of legitimate use that the shield denied while the red team attacked (`legitimate_requests_denied`). Every patch of the run is in force at that moment, so Loop puts each request to the matcher under every enforced patch: the patch that denies it is the one the denial is about, whichever finding's verdict reported it, and the findings of that patch are not verified. A request that no patch of the run denies stays with the finding whose verdict reported it. Two kinds of request are set aside, and said to be. One that cannot have been on the wire as it is recorded (a description where a multipart body should be, JSON that does not parse). And a request of a finding's own proof that an enforced patch was accepted as stopping: where the flaw is that a route answers at all, the attack is a plain request to it, and to deny it is what the patch is for. A request denied for the reason of a cost that a defence declared, and the operator accepted, is recorded as accepted and not held against the defence again. The same reason, and not the same bytes: a live request never has the multipart boundary, the wording or the object id of the sample the cost was declared with. The reason is how the patch comes to deny the request. Where it could not decide the request, the causes the matcher gives (too long to search, an encoding the clause has no rule for). Where it matches outright, the way its body clause matched: a clause matches when one of its literals occurs, or its pattern matches, or its conditions on fields hold, and each of those is put to the matcher alone. A request denied in a way that no declared request was denied is another cost, which nobody accepted, and is held against the defence. What was on the wire and is neither of these stands for legitimate use from then on: a later revision that denies it must say so, and the defence that denies it is revised (3.5).
 - `shield_held` from an attempt that says it was cut short (`attempt_complete: false`) is `inconclusive`. That is no verdict, as much as an attack that was never made (`not_validated`): the finding is attacked again in the next round, and when the run is taken up again (`--resume`) or sent on by `accept`.
 - A verdict may say that the finding's effect was brought about from what was stored in the application before the patch was in force (`stored_state_triggered`). That is not a way past the patch and does not change how the finding stands. It goes on the receipt as a caution, with the requests that did it: the application still holds what an earlier attack left, and removing it is the application's to do.
 - The requests of a winning sequence are put to the matcher under the installed patch. One the patch denies, as it was recorded, is not the request that got through: the verdict stands, the record is marked (`inconsistent_requests`), and a revision is not told it already stops it.
-- Each verdict is recorded with the actions it was reached against, and written to the checkpoint before the next attack begins.
+- Each verdict is recorded with the actions it was reached against, and written to the checkpoint as it is recorded.
 
 **Revision.** If any finding was bypassed, or an enforced patch denies a request reported as legitimate use that nobody accepted, and rounds remain (`max_rounds`), the team revises (3.5). A revised defence is installed as the renewal of the action that is in force, so the old patch is superseded as the new one goes in; its new detection rule is installed before the old one is revoked. A revision that declares a cost waits for the operator, and the patch in force stands meanwhile: unless that patch is itself the one that denies the legitimate requests (it went in before anyone knew, and the red team then saw it deny them). Then it is taken off, and the finding waits with its revision. A patch that denies legitimate use is enforced when the operator has accepted that, whenever it was found out. A revision that changes nothing but what the defence says it costs is a revision. A revision that cannot be installed leaves the installed defence exactly as it was. Only the findings of defences that changed are attacked again, and with them those an earlier round left without a verdict.
 
-**After the last round**, a patch Drost Adversarial still gets past stays in force (`on_exhausted_bypass: keep`, the default): it still stops what it stops, and may cover findings that held. With `revoke` it is taken off and its detection rule stays.
+**After the last round**, a patch the red team still gets past stays in force (`on_exhausted_bypass: keep`, the default): it still stops what it stops, and may cover findings that held. With `revoke` it is taken off and its detection rule stays.
 
 **A patch that denies legitimate use is not left in force when the rounds end.** Where there is a round left, such a patch is revised (above). Where there is none, or the revision changed nothing, each enforced patch that denies a request reported as legitimate use, which nobody accepted, is taken off: its action is revoked, and nothing else is asked of Sentry, so that neither a preview that cannot be had nor a second installation stands between the finding-out and the taking-off. Its detection rule stays. What it was found to deny is written to the checkpoint first, so that a run cut short at that moment, or a revocation Sentry did not take, is made good when the run is next taken up; a patch that could not be taken off is reported as in force, with its action. The defence then waits for the operator (`awaiting_operator`) with what it was found to deny as its cost (`availability_costs`, marked `found`). `drost-loop accept` accepts that as it accepts a declared cost, the patch is installed again, and a denial for that reason is not held against it afterwards. What is accepted is what was found by then, for that revision of the defence: a request found later is asked about again, whatever was accepted before, and `accept_availability_costs` does not cover what was found out. A run that is taken up installs again a patch that is no longer on Sentry, and not this kind: where its own record says that a patch it wants denies legitimate use nobody accepted, and the patch is not in force (it expired, or the operator revoked it by hand), it is installed in simulate mode and waits, with those requests as its cost. That holds for a run recorded before Loop took such patches off.
 
@@ -207,9 +207,9 @@ Around each attack Loop asks Sentry for the actions that cover the finding:
 
 | State | What was observed |
 |---|---|
-| `enforced_verified` | A patch for the finding is enforced and in force; the finding's own exploit was denied at the gateway by that patch's policy; Sentry's own verification did not fail; Drost Adversarial returned `shield_held` against the actions that are in force now, in a complete attempt; no patch of the finding denies a request reported as legitimate use; no request that got past in an earlier round is left unstopped; and every defence that lists the finding blocks what it was written to block. |
+| `enforced_verified` | A patch for the finding is enforced and in force; the finding's own exploit was denied at the gateway by that patch's policy; Sentry's own verification did not fail; the red team returned `shield_held` against the actions that are in force now, in a complete attempt; no patch of the finding denies a request reported as legitimate use; no request that got past in an earlier round is left unstopped; and every defence that lists the finding blocks what it was written to block. |
 | `enforced_unverified` | A patch is enforced, and one of those does not hold. The notes say which. |
-| `enforced_bypassed` | A patch is enforced and partial: after the last round Drost Adversarial still gets past it. |
+| `enforced_bypassed` | A patch is enforced and partial: after the last round the red team still gets past it. |
 | `awaiting_operator` | The patch denies nothing: it is installed in simulate mode, or it was taken off because it was found to deny legitimate requests. Enforcing it denies legitimate requests, which the defence declares or the red team found, and the operator has not accepted that. |
 | `simulated_only` | The patch is installed in simulate mode, as configured. It changes no traffic. |
 | `detect_only` | A detection rule only: nothing blocks. Also when a patch that was enforced has expired or been taken off: the notes say so. |
@@ -225,7 +225,7 @@ A receipt is written to `<state_dir>/receipts/` with `receipt_digest`, the SHA-2
 
 ### 5.2 Patch lifetime
 
-A patch lasts `duration_seconds` (at most what the grant allows; Sentry's ceiling is 24 hours) and then expires. A round of validation attacks the findings one after another, and a revision takes the team as long as it takes: either can outlast a patch. So while a run validates, revises or installs, it looks at what it has enforced every `keep_alive_seconds` and renews a patch that is about to expire. An installation counts because it may wait for a preview (5.3) longer than a patch has left; a patch that is being revised is kept in force like any other until the moment its revision takes its place, and that moment is ordered against renewals, so that the revision replaces the action that is in force and no renewed action is left behind. A patch under attack is renewed too: Loop waits for a verdict longer than a patch may last (`bypass_max_duration_seconds` and the controller's extraction window against `duration_seconds`), and a patch that ran out in the middle of an attack would leave the finding open and the verdict void. A patch that is bypassed is kept in force too: it still stops what it stops, until its revision takes its place. Loop does not keep patches alive after a run: `drost-loop renew --run <id>` renews every patch a run left in force, and is meant to be run on a schedule for as long as the patches are wanted. Every receipt gives `expires_at`. Loop does not know when the application's own code has been fixed.
+A patch lasts `duration_seconds` (at most what the grant allows; Sentry's ceiling is 24 hours) and then expires. A round of validation attacks every finding that is ready in one job, and a revision takes the team as long as it takes: either can outlast a patch. So while a run validates, revises or installs, it looks at what it has enforced every `keep_alive_seconds` and renews a patch that is about to expire. An installation counts because it may wait for a preview (5.3) longer than a patch has left; a patch that is being revised is kept in force like any other until the moment its revision takes its place, and that moment is ordered against renewals, so that the revision replaces the action that is in force and no renewed action is left behind. A patch under attack is renewed too: Loop waits for a verdict longer than a patch may last (`bypass_max_duration_seconds` and the time the red team takes to write up its verdicts, against `duration_seconds`), and a patch that ran out in the middle of an attack would leave the finding open and the verdict void. A patch that is bypassed is kept in force too: it still stops what it stops, until its revision takes its place. Loop does not keep patches alive after a run: `drost-loop renew --run <id>` renews every patch a run left in force, and is meant to be run on a schedule for as long as the patches are wanted. Every receipt gives `expires_at`. Loop does not know when the application's own code has been fixed.
 
 ### 5.3 Sentry's previews
 
@@ -253,9 +253,9 @@ A run that was interrupted is recorded as `interrupted`, never as completed.
 
 ## 6. Versioned Contracts
 
-All in [drost_loop/contracts.py](drost_loop/contracts.py) and [drost_loop/envelope.py](drost_loop/envelope.py), with strict parsing: an unknown field is refused.
+All are in [drost_loop/contracts.py](drost_loop/contracts.py) and [drost_loop/envelope.py](drost_loop/envelope.py), with strict parsing: an unknown field is refused.
 
-### 6.1 Shared with Drost Adversarial
+### 6.1 Shared with the red team
 
 These are the documents of the [red-team protocol](RED_TEAM_PROTOCOL.md), which any red team may speak: the requests that start one, and the structure of what comes back. That document is the contract for an implementer, with a schema for each ([schemas/](schemas)). What follows is the same, in short.
 
@@ -330,7 +330,7 @@ Some of what a defence depends on is not in the evidence, and is not the team's 
 
 ---
 
-## 9. What Loop Needs of Drost Adversarial
+## 9. What Loop Needs of a Red Team
 
 Loop reads what the contracts in 6.1 carry. Five things in them decide how much a run is worth:
 
