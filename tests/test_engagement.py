@@ -261,7 +261,7 @@ class Run:
         self.checkpoint: dict[str, Any] = {}
 
 
-def run_engagement(tmp_path: Path, standin: Any, sentry_match_bin: str, bundle: FindingsBundle | None, *, verifier=None, programs=None,
+def run_engagement(tmp_path: Path, standin: Any, sentry_match_bin: str, bundle: FindingsBundle | None, *, verifier=None, adversarial=None, programs=None,
                    shape: Shape = SHAPE, resume: str | None = None, accept: tuple[str, ...] = (), api_schema: dict | None = None,
                    operator_benign: tuple[HTTPExchange, ...] = (), **cfg: Any) -> Run:
     """Take a bundle through the whole loop, or take up the run `resume` in the same `tmp_path`, with the
@@ -288,7 +288,7 @@ def run_engagement(tmp_path: Path, standin: Any, sentry_match_bin: str, bundle: 
         await engine.start()
         try:
             applier = LoopApplier(
-                sentry=sentry, synthesizer=engine, custom_bypass_verifier=verifier, receipts_dir=tmp_path / "receipts",
+                sentry=sentry, synthesizer=engine, adversarial_client=adversarial, custom_bypass_verifier=verifier, receipts_dir=tmp_path / "receipts",
                 cfg=ApplierConfig(**{"grant_id": GRANT_ID, "grant_revision": 1, "gateway_url": getattr(standin, "gateway_url", standin.url),
                                      "policy_sync_wait_seconds": 0.01,
                                      "incident_wait_seconds": 0.5, "action_apply_wait_seconds": 2.0, **cfg}))

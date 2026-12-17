@@ -359,6 +359,92 @@ def test_a_run_validated_by_a_red_team_that_is_not_drosts(tmp_path: Path, sentry
             assert "Its validation reached no verdict (inconclusive" in receipt.notes
 
 
+def test_loop_validates_every_finding_of_a_round_in_one_target_wide_job(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When Loop validates through `AdversarialLoopClient`, all attackable findings of a round go out
+    together in one `run_bypass_verification` job (`findings` -> `bypass_verdicts`), rather than one
+    job per finding."""
+    from drost_loop.redteam import RoundVerification
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
+    crossed: list[tuple[str, dict]] = []
+    for module in (adversarial_client, redteam):
+        def sealing(*, payload_type, body, _seal=module.seal_loop_envelope, **rest):
+            crossed.append((payload_type, json.loads(json.dumps(body))))
+            return _seal(payload_type=payload_type, body=body, **rest)
+        monkeypatch.setattr(module, "seal_loop_envelope", sealing)
+
+    class RoundAgent:
+        def __init__(self, bundle: FindingsBundle) -> None:
+            self.bundle = bundle
+            self.rounds: list[RoundVerification] = []
+
+        def discover(self, request: Discovery) -> FindingsBundle:
+            return self.bundle
+
+        def verify(self, request: Verification) -> BypassVerdict:
+            raise AssertionError("Loop must send one round job, not per-finding jobs")
+
+        def verify_round(self, request: RoundVerification) -> list[BypassVerdict]:
+            self.rounds.append(request)
+            return [verdict(f, request.round, "shield_held", f.base_url) for f in request.findings]
+
+    with StandIn(sentry_match_bin) as standin:
+        bundle = shop_bundle(standin.url)
+        agent = RoundAgent(bundle)
+        with red_team(agent) as (_server, client, _mine):
+            client.poll_interval = 0.02
+            run = run_engagement(tmp_path / "round-batch", standin, sentry_match_bin, bundle, adversarial=client)
+
+    assert len(agent.rounds) == 1
+    (asked,) = agent.rounds
+    assert [f.finding_id for f in asked.findings] == ["F-001", "F-002", "F-003"]
+    assert set(asked.defense_summaries) == {"F-001", "F-002", "F-003"}
+    assert [run.receipts[fid].final_state for fid in ("F-001", "F-002", "F-003", "F-004")] == [
+        "enforced_verified", "enforced_verified", "enforced_verified", "detect_only",
+    ]
+    kinds = {"drost.loop.job-request.v1": "job-request.v1.json", "drost.loop.job-accepted.v1": "job-accepted.v1.json",
+             "drost.loop.job-status-request.v1": "job-status-request.v1.json", "drost.loop.job-status-response.v1": "job-status-response.v1.json"}
+    for kind, body in crossed:
+        assert conforms(kinds[kind], body) == [], (kind, body)
+    job_requests = [body for kind, body in crossed if kind == "drost.loop.job-request.v1"]
+    assert len(job_requests) == 1 and "findings" in job_requests[0] and "finding" not in job_requests[0]
+
+    # Contract rule 2 & 3: in a single round job, attempt_complete=False on F-002 makes only F-002 inconclusive
+    # while F-001 holds; and a legitimate request denied by F-003's patch, even if carried on F-001's verdict,
+    # is attributed to F-003's patch (taking F-003 off, while F-001 still reaches enforced_verified).
+    class MixedRoundAgent(RoundAgent):
+        def verify_round(self, request: RoundVerification) -> list[BypassVerdict]:
+            self.rounds.append(request)
+            out: list[BypassVerdict] = []
+            for f in request.findings:
+                base = verdict(f, request.round, "shield_held", f.base_url)
+                if f.finding_id == "F-001":
+                    # Report a request that matches F-003's upload patch on F-001's verdict
+                    f3_req = self.bundle.finding("F-003").exploit_sequence[0]
+                    # Make it NOT wire-identical to F-003's own proof (different path query / non-proof request)
+                    denied_req = dataclasses.replace(f3_req, raw_query="note=user_copy")
+                    out.append(dataclasses.replace(base, legitimate_requests_denied=(denied_req,)))
+                elif f.finding_id == "F-002":
+                    out.append(dataclasses.replace(base, attempt_complete=False))
+                else:
+                    out.append(base)
+            return out
+
+    with StandIn(sentry_match_bin) as standin:
+        bundle = shop_bundle(standin.url)
+        mixed = MixedRoundAgent(bundle)
+        with red_team(mixed) as (_server, client, _mine):
+            client.poll_interval = 0.02
+            run2 = run_engagement(tmp_path / "round-mixed", standin, sentry_match_bin, bundle, adversarial=client, max_rounds=1)
+
+    assert len(mixed.rounds) == 1
+    assert run2.receipts["F-001"].final_state == "enforced_verified"
+    assert run2.receipts["F-002"].final_state == "enforced_unverified"
+    assert run2.receipts["F-002"].validations[-1].verdict == "inconclusive"
+    # F-003's over-blocking patch was attributed across verdicts and taken off at max_rounds=1
+    assert run2.receipts["F-003"].final_state == "awaiting_operator"
+
+
 def test_the_envelope_another_implementation_is_tested_against_opens() -> None:
     """The test vector is what somebody writing the envelope in another language checks their work
     against: Loop opens it, verifies it, and finds in it what the file says is there."""

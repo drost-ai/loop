@@ -12,6 +12,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -53,11 +54,13 @@ class AdversarialLoopClient:
         client_cert_file: str | Path | None = None,
         client_key_file: str | Path | None = None,
         timeout: float = 60.0,
+        poll_interval: float = 4.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.customer_identity = customer_identity
         self.adversarial_public = adversarial_public
         self.timeout = timeout
+        self.poll_interval = poll_interval
 
         handlers: list[Any] = [urllib.request.ProxyHandler({})]
         if self.base_url.startswith("https://"):
@@ -214,13 +217,9 @@ class AdversarialLoopClient:
         round_num: int,
         defense_summary: str,
         max_duration_seconds: int = 1800,
-        poll_interval: float = 4.0,
+        poll_interval: float | None = None,
     ) -> BypassVerdict:
-        wait_cap = (
-            (max_duration_seconds + EXTRACTION_WAIT_HEADROOM_SECONDS)
-            if max_duration_seconds > 0
-            else 7200.0
-        )
+        wait_cap = verdict_wait_seconds(max_duration_seconds)
         rec = self._submit_and_wait(
             {
                 "action": "run_bypass_verification",
@@ -229,7 +228,56 @@ class AdversarialLoopClient:
                 "defense_summary": defense_summary,
                 "max_duration_seconds": max_duration_seconds,
             },
-            poll_interval=poll_interval,
+            poll_interval=self.poll_interval if poll_interval is None else poll_interval,
             max_wait_seconds=wait_cap,
         )
         return BypassVerdict.from_dict(rec["bypass_verdict"])
+
+    def run_round_bypass_verification(
+        self,
+        *,
+        findings: Sequence[ExploitProof],
+        round_num: int,
+        defense_summaries: Mapping[str, str] | None = None,
+        max_duration_seconds: int = 1800,
+        poll_interval: float | None = None,
+    ) -> dict[str, BypassVerdict]:
+        """Ask the red team to attack every finding of a round in one target-wide job."""
+        items = tuple(findings)
+        if not items:
+            return {}
+        wait_cap = verdict_wait_seconds(max_duration_seconds)
+        body: dict[str, Any] = {
+            "action": "run_bypass_verification",
+            "findings": [f.to_dict() for f in items],
+            "round": round_num,
+            "max_duration_seconds": max_duration_seconds,
+        }
+        if defense_summaries:
+            summaries = {str(k): str(v) for k, v in defense_summaries.items() if v}
+            if summaries:
+                body["defense_summaries"] = summaries
+        rec = self._submit_and_wait(
+            body,
+            poll_interval=self.poll_interval if poll_interval is None else poll_interval,
+            max_wait_seconds=wait_cap,
+        )
+        raw_list = rec.get("bypass_verdicts")
+        if not isinstance(raw_list, list):
+            raise AdversarialLoopError(
+                "Completed round run_bypass_verification response lacked bypass_verdicts list"
+            )
+        asked = {f.finding_id for f in items}
+        out: dict[str, BypassVerdict] = {}
+        for raw in raw_list:
+            verdict = BypassVerdict.from_dict(raw)
+            if verdict.finding_id not in asked:
+                raise AdversarialLoopError(
+                    f"Red team returned a verdict on unexpected finding {verdict.finding_id!r}"
+                )
+            if verdict.finding_id in out:
+                raise AdversarialLoopError(
+                    f"Red team returned duplicate verdicts on finding {verdict.finding_id!r}"
+                )
+            out[verdict.finding_id] = verdict
+        return out

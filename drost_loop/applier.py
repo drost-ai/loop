@@ -1499,7 +1499,7 @@ class LoopApplier:
         return tuple(sorted(seen)), ""
 
     async def _validate(self, run: Run, findings: list[str], round_: int) -> None:
-        """Have Drost Adversarial attack these findings again, and record its verdict on each as it comes."""
+        """Have Drost Adversarial attack these findings again, and record its verdict on each."""
         gate = asyncio.Semaphore(max(1, self.cfg.max_concurrent_validations))
 
         def record(item: FindingValidation) -> None:
@@ -1509,57 +1509,39 @@ class LoopApplier:
             ] + [item]
             self._checkpoint(phase="validate")
 
-        # A patch that runs short while it is attacked is renewed under the attack (`_kept_alive`). So before an
-        # attack a patch is renewed only if it would not last until the run next looks at it. A renewal costs a
-        # preview, of which Sentry gives a limited number an hour: renewing every patch before every attack, as
-        # one must where nothing keeps them alive, spends them on patches that had most of their time left.
-        if self.cfg.keep_alive_seconds > 0:
-            need = max(self.cfg.renew_margin_seconds, 3 * self.cfg.keep_alive_seconds)
-        else:  # nothing renews it later: it must last the longest Loop waits for a verdict, and a margin
-            need = verdict_wait_seconds(self.cfg.bypass_max_duration_seconds) + self.cfg.renew_margin_seconds
+        def none_for(finding: str, name: str, note: str) -> None:
+            record(FindingValidation(finding, VALIDATION_NOT_RUN, round_, name, note=note[:600]))
 
-        async def one(finding: str) -> None:
-            # One at a time, as configured, and each verdict is recorded before the next attack begins:
-            # an interruption loses at most the validation that was running.
-            async with gate:
-                async with run.renewing:
-                    for inst in self._covering(run.installed, finding):
-                        await self._renew_if_short(inst, need, "before a validation can end")
-                    self._checkpoint(phase="validate")
-                await attack(finding)
+        def summary_of(covering: list[Installed]) -> str:
+            return "; ".join(
+                f"Defense revision {inst.spec.revision} ({inst.spec.patchability_class}): "
+                f"rule={inst.spec.detection_rule.rule_name}; rationale={inst.spec.rationale[:320]}"
+                for inst in covering
+            )
 
-        async def attack(finding: str) -> None:
-            covering = self._covering(run.installed, finding)
+        async def finish(
+            finding: str,
+            covering: list[Installed],
+            before: tuple[str, ...],
+            began: dict[str, tuple[str, int]],
+            verdict: BypassVerdict | None,
+        ) -> None:
             name = covering[0].spec.name
-            proof = self.bundle.finding(finding)
-
-            def none(note: str) -> None:
-                record(FindingValidation(finding, VALIDATION_NOT_RUN, round_, name, note=note[:600]))
-
-            async with run.renewing:  # not while a renewal is half done: its old action is superseded before the new one is known
-                before, gone = await self._in_force(covering)
-            if gone:
-                return none(f"The patch was not in force when the validation was to begin: {gone}.")
-            began = {inst.spec.name: (inst.action_id, inst.spec.revision) for inst in covering}
-            run.unanswered.discard(finding)
-            try:
-                verdict = await self._bypass_verdict(proof, round_, covering[0].spec)
-            except Exception as err:  # noqa: BLE001  no verdict is its own outcome: never a pass
-                log.warning("validation of %s reached no verdict: %s", finding, err)
-                run.unanswered.add(finding)
-                return none(f"{type(err).__name__}: {err}")
             async with run.renewing:
                 _after, gone = await self._in_force(covering)
             if verdict is None:
-                return none("No Drost Adversarial endpoint is configured, so the patch was not attacked again.")
+                return none_for(finding, name, "No Drost Adversarial endpoint is configured, so the patch was not attacked again.")
             if verdict.finding_id != finding:
-                return none(f"The verdict that came back is for {verdict.finding_id!r}.")
+                return none_for(finding, name, f"The verdict that came back is for {verdict.finding_id!r}.")
             # A patch renewed while it was attacked is the same patch, with no moment between the two actions: the
             # verdict is on it. One that expired, was taken off or was replaced by another revision is not.
             same = all(inst.spec.revision == began[inst.spec.name][1] and began[inst.spec.name][0] in (inst.action_id, *inst.same_patch) for inst in covering)
             if gone or not same:
-                return none(f"Drost Adversarial returned {verdict.verdict}, and it is not counted: the patch was not the same from before "
-                            f"the attack to after it ({gone or 'its action or revision changed'}).")
+                return none_for(
+                    finding, name,
+                    f"Drost Adversarial returned {verdict.verdict}, and it is not counted: the patch was not the same from before "
+                    f"the attack to after it ({gone or 'its action or revision changed'}).",
+                )
             said, note, flaws = verdict.verdict, "", ()
             if said == "shield_held" and not verdict.attempt_complete:
                 said, note = "inconclusive", "The attempt was cut short before it was complete: that nothing got past so far is not a verdict."
@@ -1584,6 +1566,96 @@ class LoopApplier:
                                      stored_state_triggered=tuple(f"{x.method} {x.path}" for x in verdict.stored_state_triggered))
             run.engagement.learn(item)
             record(item)
+
+        # A patch that runs short while it is attacked is renewed under the attack (`_kept_alive`). So before an
+        # attack a patch is renewed only if it would not last until the run next looks at it. A renewal costs a
+        # preview, of which Sentry gives a limited number an hour: renewing every patch before every attack, as
+        # one must where nothing keeps them alive, spends them on patches that had most of their time left.
+        if self.cfg.keep_alive_seconds > 0:
+            need = max(self.cfg.renew_margin_seconds, 3 * self.cfg.keep_alive_seconds)
+        else:  # nothing renews it later: it must last the longest Loop waits for a verdict, and a margin
+            need = verdict_wait_seconds(self.cfg.bypass_max_duration_seconds) + self.cfg.renew_margin_seconds
+
+        # Over the red-team protocol, every ready finding of the round is attacked together in one target-wide job.
+        if self.custom_bypass_verifier is None and self.adversarial is not None and hasattr(self.adversarial, "run_round_bypass_verification"):
+            async with run.renewing:
+                seen_inst: set[str] = set()
+                for finding in findings:
+                    for inst in self._covering(run.installed, finding):
+                        if inst.spec.name not in seen_inst:
+                            seen_inst.add(inst.spec.name)
+                            await self._renew_if_short(inst, need, "before a validation can end")
+                self._checkpoint(phase="validate")
+
+            ready: dict[str, tuple[list[Installed], tuple[str, ...], dict[str, tuple[str, int]]]] = {}
+            for finding in findings:
+                covering = self._covering(run.installed, finding)
+                name = covering[0].spec.name
+                async with run.renewing:
+                    before, gone = await self._in_force(covering)
+                if gone:
+                    none_for(finding, name, f"The patch was not in force when the validation was to begin: {gone}.")
+                    continue
+                began = {inst.spec.name: (inst.action_id, inst.spec.revision) for inst in covering}
+                run.unanswered.discard(finding)
+                ready[finding] = (covering, before, began)
+
+            if not ready:
+                return
+            proofs = [self.bundle.finding(finding) for finding in ready]
+            summaries = {finding: summary_of(covering) for finding, (covering, _before, _began) in ready.items()}
+            try:
+                verdicts = await asyncio.to_thread(
+                    self.adversarial.run_round_bypass_verification,
+                    findings=proofs,
+                    round_num=round_,
+                    defense_summaries=summaries,
+                    max_duration_seconds=self.cfg.bypass_max_duration_seconds,
+                )
+            except Exception as err:  # noqa: BLE001  no verdict is its own outcome: never a pass
+                log.warning("validation round %d (%s) reached no verdict: %s", round_, ", ".join(ready), err)
+                for finding, (covering, _before, _began) in ready.items():
+                    run.unanswered.add(finding)
+                    none_for(finding, covering[0].spec.name, f"{type(err).__name__}: {err}")
+                return
+
+            for finding, (covering, before, began) in ready.items():
+                verdict = verdicts.get(finding)
+                if verdict is None:
+                    run.unanswered.add(finding)
+                    none_for(finding, covering[0].spec.name, "No verdict came back for this finding.")
+                    continue
+                await finish(finding, covering, before, began, verdict)
+            return
+
+        async def one(finding: str) -> None:
+            # One at a time, as configured, and each verdict is recorded before the next attack begins:
+            # an interruption loses at most the validation that was running.
+            async with gate:
+                async with run.renewing:
+                    for inst in self._covering(run.installed, finding):
+                        await self._renew_if_short(inst, need, "before a validation can end")
+                    self._checkpoint(phase="validate")
+                await attack(finding)
+
+        async def attack(finding: str) -> None:
+            covering = self._covering(run.installed, finding)
+            name = covering[0].spec.name
+            proof = self.bundle.finding(finding)
+
+            async with run.renewing:  # not while a renewal is half done: its old action is superseded before the new one is known
+                before, gone = await self._in_force(covering)
+            if gone:
+                return none_for(finding, name, f"The patch was not in force when the validation was to begin: {gone}.")
+            began = {inst.spec.name: (inst.action_id, inst.spec.revision) for inst in covering}
+            run.unanswered.discard(finding)
+            try:
+                verdict = await self._bypass_verdict(proof, round_, covering[0].spec)
+            except Exception as err:  # noqa: BLE001  no verdict is its own outcome: never a pass
+                log.warning("validation of %s reached no verdict: %s", finding, err)
+                run.unanswered.add(finding)
+                return none_for(finding, name, f"{type(err).__name__}: {err}")
+            await finish(finding, covering, before, began, verdict)
 
         await asyncio.gather(*(one(finding) for finding in findings))
 
