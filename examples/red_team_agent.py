@@ -2,8 +2,10 @@
 """A whole red-team agent for Drost Loop, in one file. Copy it and put your own agent in.
 
 Loop asks a red team for two things (RED_TEAM_PROTOCOL.md): to attack an application and say
-what it found, and to attack one finding again once a patch is in force. An agent is those two
-functions. `drost_loop.redteam.RedTeamServer` does the rest: the three routes, the jobs, the
+what it found, and to attack again what it found once patches are in force. An agent is those two
+functions. Loop may ask about a round's findings in one job: an agent that has only `verify` is
+then asked about each in turn, and one that also has `verify_round(request) -> list[BypassVerdict]`
+is given them all at once, to attack the whole target in one go. `drost_loop.redteam.RedTeamServer` does the rest: the three routes, the jobs, the
 sealed envelopes, and the checks that nothing goes out that Loop would refuse.
 
 This agent does deliberately little, and says so in what it returns:

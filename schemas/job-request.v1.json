@@ -58,28 +58,66 @@
     },
     {
       "title": "run_bypass_verification",
+      "description": "Attack again what was found, now that patches are in force. Either `finding`, for one finding, or `findings`, for every finding of a round in one job. A red team takes both.",
       "required": [
-        "finding",
         "round"
       ],
       "properties": {
         "action": {
           "const": "run_bypass_verification"
         },
-        "finding": {
-          "$ref": "findings-bundle.v1.json#/$defs/proof",
-          "description": "The finding to attack again, as the red team gave it."
-        },
         "round": {
           "type": "integer",
           "minimum": 1,
-          "description": "How many times this finding has now been attacked again, from 1."
+          "description": "How many times these findings have now been attacked again, from 1."
+        },
+        "finding": {
+          "$ref": "findings-bundle.v1.json#/$defs/proof",
+          "description": "One finding to attack again, as the red team gave it. The result is `bypass_verdict`."
         },
         "defense_summary": {
           "type": "string",
-          "description": "What was installed, in words. It may be ignored."
+          "description": "With `finding`: what was installed for it, in words. It may be ignored."
+        },
+        "findings": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "findings-bundle.v1.json#/$defs/proof"
+          },
+          "description": "The findings of a round to attack again in one job, each as the red team gave it and none twice. The result is `bypass_verdicts`: one verdict for each.",
+          "uniqueItems": true
+        },
+        "defense_summaries": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "With `findings`: what was installed for each, in words, by finding id. It may be ignored."
         }
-      }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "finding"
+          ],
+          "not": {
+            "required": [
+              "findings"
+            ]
+          }
+        },
+        {
+          "required": [
+            "findings"
+          ],
+          "not": {
+            "required": [
+              "finding"
+            ]
+          }
+        }
+      ]
     },
     {
       "title": "extract_existing_attempt",

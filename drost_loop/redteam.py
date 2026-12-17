@@ -1,8 +1,9 @@
 """The red team's side of the red-team protocol (`RED_TEAM_PROTOCOL.md`), for any agent.
 
 Loop asks a red team for two things: to attack an application and say what it found
-(`run_discovery`), and to attack one finding again once a patch is in force and say whether the
-patch held (`run_bypass_verification`). `adversarial_client.py` is Loop's side of that exchange.
+(`run_discovery`), and to attack again what it found once patches are in force and say of each
+finding whether its patch held (`run_bypass_verification`: one finding, or every finding of a
+round in one job). `adversarial_client.py` is Loop's side of that exchange.
 This is the other side, as a small server that any adversarial agent can stand behind: the agent
 is two functions, and the jobs, the sealed envelopes and the checks on what goes out are done
 here.
@@ -12,6 +13,8 @@ here.
     class MyAgent:
         def discover(self, request: Discovery) -> FindingsBundle: ...
         def verify(self, request: Verification) -> BypassVerdict: ...
+        # optional: one attack on the whole target for all the findings of a round
+        def verify_round(self, request: RoundVerification) -> list[BypassVerdict]: ...
 
     RedTeamServer(MyAgent(), identity=mine, customers=[loops_public_identity]).serve("127.0.0.1", 9443)
 
@@ -83,7 +86,27 @@ class Verification:
     options: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class RoundVerification:
+    """What Loop asks for when it asks a red team to attack every finding of a round again, in one job.
+
+    Patches for these findings are in force at the gateway, all at once. One attack on the
+    whole target can try them all, and use the application as its users do once, where an attack
+    for each finding would repeat both. `defense_summaries` says in words what was installed for
+    each finding, by its id, and may be ignored. `max_duration_seconds` is for the whole job.
+    The answer is one verdict for each finding, no more and no fewer."""
+
+    findings: tuple[ExploitProof, ...]
+    round: int
+    defense_summaries: dict[str, str] = field(default_factory=dict)
+    max_duration_seconds: int = 0
+    options: dict[str, Any] = field(default_factory=dict)
+
+
 class RedTeamAgent(Protocol):
+    """An agent is these two. One that also has `verify_round(RoundVerification) -> list[BypassVerdict]` is
+    given a round's findings in one call; one that has not is asked about them one at a time."""
+
     def discover(self, request: Discovery) -> FindingsBundle: ...
 
     def verify(self, request: Verification) -> BypassVerdict: ...
@@ -168,7 +191,8 @@ class RedTeamServer:
     def _do(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
         """Do what was asked, and let nothing out that Loop would refuse: a bundle for another
         target, a verdict on another finding, a document that is not what its format says."""
-        known = {"action", "target_id", "target_url", "scope_notes", "max_duration_seconds", "finding", "round", "defense_summary", "attempt_dir"}
+        known = {"action", "target_id", "target_url", "scope_notes", "max_duration_seconds", "finding", "findings", "round", "defense_summary",
+                 "defense_summaries", "attempt_dir"}
         options = {key: value for key, value in body.items() if key not in known}
         seconds = int(body.get("max_duration_seconds") or 0)
         if action == ACTION_DISCOVER:
@@ -178,16 +202,50 @@ class RedTeamServer:
             bundle = self.agent.discover(Discovery(target_id, target_url.rstrip("/"), str(body.get("scope_notes") or ""), seconds, options))
             return {"findings_bundle": self._checked_bundle(bundle, target_id)}
         if action == ACTION_VERIFY:
-            finding = ExploitProof.from_dict(body["finding"])
-            verdict = self.agent.verify(Verification(finding, int(body.get("round") or 1), str(body.get("defense_summary") or ""), seconds, options))
-            verdict = BypassVerdict.from_dict(verdict.to_dict())  # as Loop will read it
-            if verdict.finding_id != finding.finding_id:
-                raise ValueError(f"the agent returned a verdict on {verdict.finding_id!r}; it was asked about {finding.finding_id!r}")
-            return {"bypass_verdict": verdict.to_dict()}
+            round_ = int(body.get("round") or 1)
+            if ("finding" in body) == ("findings" in body):
+                raise ValueError("run_bypass_verification needs `finding`, for one finding, or `findings`, for the findings of a round: one of the two")
+            if "finding" in body:
+                finding = ExploitProof.from_dict(body["finding"])
+                verdict = self._checked_verdict(self.agent.verify(Verification(finding, round_, str(body.get("defense_summary") or ""), seconds, options)), finding)
+                return {"bypass_verdict": verdict}
+            return {"bypass_verdicts": self._verify_round(body, round_, seconds, options)}
         if action == ACTION_EXTRACT and hasattr(self.agent, "extract"):
             target_id = str(body.get("target_id") or "")
             return {"findings_bundle": self._checked_bundle(self.agent.extract(str(body.get("attempt_dir") or ""), target_id), target_id)}
         raise ValueError(f"unsupported_action: {action!r}")
+
+    def _verify_round(self, body: dict[str, Any], round_: int, seconds: int, options: dict[str, Any]) -> list[dict[str, Any]]:
+        """The findings of a round in one job: one verdict for each, in the order they were asked about."""
+        raw = body.get("findings")
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("`findings` is a list of at least one finding")
+        findings = tuple(ExploitProof.from_dict(item) for item in raw)
+        ids = [finding.finding_id for finding in findings]
+        if len(set(ids)) != len(ids):
+            raise ValueError("`findings` names a finding twice")
+        summaries = body.get("defense_summaries") or {}
+        if not isinstance(summaries, dict):
+            raise ValueError("`defense_summaries` is an object of summaries by finding id")
+        summaries = {str(key): str(value) for key, value in summaries.items()}
+        attack_all = getattr(self.agent, "verify_round", None)
+        if callable(attack_all):
+            verdicts = list(attack_all(RoundVerification(findings, round_, summaries, seconds, options)))
+        else:
+            # An agent that attacks one finding at a time is asked about each in turn, and the job's time is shared out.
+            each = max(1, seconds // len(findings)) if seconds > 0 else 0
+            verdicts = [self.agent.verify(Verification(finding, round_, summaries.get(finding.finding_id, ""), each, options)) for finding in findings]
+        said = {verdict.finding_id: verdict for verdict in verdicts}
+        if len(said) != len(verdicts) or set(said) != set(ids):
+            raise ValueError(f"the agent returned verdicts on {sorted(verdict.finding_id for verdict in verdicts)}; it was asked about {sorted(ids)}: one for each, no more and no fewer")
+        return [self._checked_verdict(said[finding.finding_id], finding) for finding in findings]
+
+    @staticmethod
+    def _checked_verdict(verdict: BypassVerdict, finding: ExploitProof) -> dict[str, Any]:
+        again = BypassVerdict.from_dict(verdict.to_dict())  # as Loop will read it
+        if again.finding_id != finding.finding_id:
+            raise ValueError(f"the agent returned a verdict on {again.finding_id!r}; it was asked about {finding.finding_id!r}")
+        return again.to_dict()
 
     @staticmethod
     def _checked_bundle(bundle: FindingsBundle, target_id: str) -> dict[str, Any]:
@@ -342,5 +400,5 @@ def review_bundle(bundle: FindingsBundle) -> list[str]:
     return notes
 
 
-__all__ = ["ACTION_DISCOVER", "ACTION_EXTRACT", "ACTION_VERIFY", "Discovery", "PROTOCOL", "RedTeamAgent", "RedTeamServer", "Refused", "Verification",
-           "review_bundle", "server_tls"]
+__all__ = ["ACTION_DISCOVER", "ACTION_EXTRACT", "ACTION_VERIFY", "Discovery", "PROTOCOL", "RedTeamAgent", "RedTeamServer", "Refused", "RoundVerification",
+           "Verification", "review_bundle", "server_tls"]

@@ -25,7 +25,14 @@
     },
     "bypass_verdict": {
       "$ref": "bypass-verdict.v1.json",
-      "description": "The result of `run_bypass_verification`, when `status` is `completed`."
+      "description": "The result of `run_bypass_verification` for one `finding`, when `status` is `completed`."
+    },
+    "bypass_verdicts": {
+      "type": "array",
+      "items": {
+        "$ref": "bypass-verdict.v1.json"
+      },
+      "description": "The result of `run_bypass_verification` for the `findings` of a round, when `status` is `completed`: one verdict for each finding that was asked about."
     }
   }
 }

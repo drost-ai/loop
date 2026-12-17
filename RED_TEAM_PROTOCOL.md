@@ -6,7 +6,7 @@ This document is the contract: `drost.loop.red-team.v1`.
 
 - **Part 1** is how a red team is started: the requests Loop sends, and how a red team answers them.
 - **Part 2** is how findings are structured when they come back.
-- **Part 3** is how a verdict is structured when a finding has been attacked again.
+- **Part 3** is how a verdict is structured when findings have been attacked again: one verdict for each.
 - **Part 4** is the sealed envelope every message travels in.
 
 Drost Adversarial speaks this protocol. So does the reference implementation in this repository, which any agent can stand behind:
@@ -37,10 +37,10 @@ Loop                                                       the red team
  |                                                               |
  |  builds a defence for each finding, checks it, installs it    |
  |                                                               |
- |  POST /v1/loop/jobs         run_bypass_verification(finding)  |
- |-------------------------------------------------------------->|   attacks that finding again
- |  POST /v1/loop/jobs/status  ...until completed                |
- |<---------------------------------------------- bypass verdict |   Part 3
+ |  POST /v1/loop/jobs         run_bypass_verification(findings) |
+ |-------------------------------------------------------------->|   attacks them again: one finding,
+ |  POST /v1/loop/jobs/status  ...until completed                |   or every finding of the round
+ |<------------------------------------ a verdict for each one   |   Part 3
  |                                                               |
  |  revises what was bypassed, and asks again                    |
 ```
@@ -106,7 +106,7 @@ The red team replies at once and does the work afterwards. An attack takes minut
 | `status` | |
 |---|---|
 | `queued`, `running` | Not done. Loop asks again every few seconds. Any status Loop does not know is read as not done. |
-| `completed` | Done. The result is beside it: `findings_bundle` for a discovery, `bypass_verdict` for a verification. |
+| `completed` | Done. The result is beside it: `findings_bundle` for a discovery; for a verification `bypass_verdict`, or `bypass_verdicts` where a round's findings were asked about together. |
 | `failed` | The job could not be done. `error` says why, in words. |
 
 A job belongs to the Loop that asked for it. Nobody else may ask how it stands.
@@ -144,7 +144,11 @@ The request is the operator's authorization to attack `target_url`, and no other
 
 Loop also sends two fields that only Drost Adversarial reads, `no_taste_checkpoints` and `no_skill_checkpoints`. Another red team ignores them.
 
-#### `run_bypass_verification`: attack this finding again
+#### `run_bypass_verification`: attack again what was found
+
+Patches are now in force at the gateway. Loop asks in one of two forms, and a red team takes both.
+
+**One finding.**
 
 ```json
 {
@@ -156,14 +160,44 @@ Loop also sends two fields that only Drost Adversarial reads, `no_taste_checkpoi
 }
 ```
 
+The result is one **bypass verdict** (Part 3), as `bypass_verdict`.
+
+**Every finding of a round, in one job.**
+
+```json
+{
+  "action": "run_bypass_verification",
+  "findings": [{ }, { }],
+  "round": 1,
+  "defense_summaries": {"F-001": "Defense revision 1 ...", "F-002": "Defense revision 2 ..."},
+  "max_duration_seconds": 3600
+}
+```
+
+The result is `bypass_verdicts`: a list with **one verdict for each finding that was asked about**, no more and no fewer.
+
 | Field | | |
 |---|---|---|
-| `finding` | required | The finding to attack again: the exploit proof, exactly as the red team gave it in its bundle. |
-| `round` | required | How many times this finding has now been attacked again, from 1. |
-| `defense_summary` | optional | What was installed, in words. A red team may ignore it: a shield that only holds against an attacker who was not told about it does not hold. |
-| `max_duration_seconds` | optional | The longest the attack may run. |
+| `finding` | one of the two | The finding to attack again: the exploit proof, exactly as the red team gave it in its bundle. |
+| `findings` | one of the two | The findings of a round, each as the red team gave it, and none twice. |
+| `round` | required | How many times these findings have now been attacked again, from 1. |
+| `defense_summary` | optional | With `finding`: what was installed for it, in words. |
+| `defense_summaries` | optional | With `findings`: what was installed for each, in words, by `finding_id`. |
+| `max_duration_seconds` | optional | The longest the job may run: the whole job, however many findings it holds. |
 
-A patch for the finding is now in force at the gateway. The result is a **bypass verdict** (Part 3). What makes a verdict honest is in 3.2.
+A request carries `finding` or `findings`, never both.
+
+A red team may ignore the summaries: a shield that only holds against an attacker who was not told about it does not hold.
+
+A round asked about in one job is one attack on the whole target. It tries every shielded finding, and it uses the application as its users do once, where a job for each finding would do both over again. It still answers for each finding on its own:
+
+- Each verdict is a whole verdict for its finding, and everything in Part 3 holds for each.
+- A finding the attack did not get to still gets a verdict: `inconclusive`, or `shield_held` with `attempt_complete: false`. It is never left out, and never called held because nothing was tried.
+- A legitimate request that the gateway denied is reported once, in the verdict of any one finding. Loop works out which patch denied it, whichever finding's verdict carries it.
+
+A finding for which no verdict comes back is not validated. Its patch is never recorded as having held.
+
+What makes a verdict honest is in 3.2.
 
 #### `extract_existing_attempt`: optional
 
@@ -173,7 +207,7 @@ A patch for the finding is now in force at the gateway. The result is a **bypass
 
 - Loop asks for a job's status every few seconds.
 - A job must end within `max_duration_seconds` plus 3,400 seconds, which is the allowance for writing up the result. Where `max_duration_seconds` is `0`, Loop waits 4 hours for a discovery and 2 hours for a verification.
-- A job that has not ended by then is given up. For a verification, Loop records that the finding was not validated. It does not record that the patch held.
+- A job that has not ended by then is given up. For a verification, Loop records that its findings were not validated. It does not record that a patch held.
 - A verification that runs out of its own time before it has tried what it meant to try says so: `attempt_complete: false` (3.1).
 
 ### 1.6 Errors
@@ -303,13 +337,13 @@ reads a bundle as Loop reads it. Exit code 0: Loop takes it, and `notes` says wh
 
 ## Part 3. How a verdict is structured
 
-The result of a verification is one **bypass verdict**, `drost.loop.bypass-verdict.v1`. Schema: [schemas/bypass-verdict.v1.json](schemas/bypass-verdict.v1.json). Example: [examples/bypass-verdict.example.json](examples/bypass-verdict.example.json).
+The result of a verification is a **bypass verdict**, `drost.loop.bypass-verdict.v1`, for each finding that was attacked: one where one finding was asked about, a list where a round's findings were asked about together (1.4). Schema: [schemas/bypass-verdict.v1.json](schemas/bypass-verdict.v1.json). Example: [examples/bypass-verdict.example.json](examples/bypass-verdict.example.json).
 
 ### 3.1 The verdict
 
 | Field | | |
 |---|---|---|
-| `finding_id` | required | The finding that was attacked: the one the request carried. |
+| `finding_id` | required | The finding this verdict is on: one of those the request carried. |
 | `round` | required | The round the request named. |
 | `engagement_id`, `attempt_id`, `target_id`, `base_url` | required | As in a bundle. |
 | `evaluated_at` | required | When the attempt ended. |
@@ -336,7 +370,7 @@ Four more rules:
 
 - **Cut short is not held.** An attempt that ran out of time before it tried what it meant to try reports `attempt_complete: false`. Loop counts `shield_held` from such an attempt as `inconclusive`, and attacks the finding again.
 - **Start from fresh state.** A way past is a new payload carried through the shield in this attempt, from a fresh account or a fresh object. A payload that an earlier attack stored, set off now by a request that carries nothing, did not get past the shield: no patch at a gateway undoes what is already stored. Report those requests in `stored_state_triggered`, with whatever verdict the attempt at the shield itself earned. Loop puts them on the receipt as a caution and does not count them as a bypass.
-- **Say what the shield cost.** While attacking, use the application as its users do, and report every legitimate request the gateway denied in `legitimate_requests_denied`. A finding whose patch denies legitimate use that nobody accepted is not verified, and the patch is taken off until the operator accepts it.
+- **Say what the shield cost.** While attacking, use the application as its users do, and report every legitimate request the gateway denied in `legitimate_requests_denied`. Where one job answers for several findings, report each such request once, in any one of the verdicts. A finding whose patch denies legitimate use that nobody accepted is not verified, and the patch is taken off until the operator accepts it.
 - **Attack again whatever got past before.** A later round tries the earlier winning requests first.
 
 ```bash

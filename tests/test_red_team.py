@@ -21,8 +21,8 @@ from referencing import Registry, Resource
 from drost_loop import adversarial_client, cli, redteam
 from drost_loop.adversarial_client import AdversarialLoopClient, AdversarialLoopError
 from drost_loop.contracts import BypassVerdict, ExploitProof, FindingsBundle, HTTPExchange, PayloadCarrier
-from drost_loop.envelope import generate_loop_identity, seal_loop_envelope
-from drost_loop.redteam import Discovery, RedTeamServer, Refused, Verification, review_bundle
+from drost_loop.envelope import generate_loop_identity, open_loop_envelope, seal_loop_envelope
+from drost_loop.redteam import Discovery, RedTeamServer, Refused, RoundVerification, Verification, review_bundle
 
 from .helpers import StandIn, shop_bundle
 from .test_engagement import run_engagement
@@ -144,6 +144,99 @@ def test_a_red_team_answers_only_the_loop_it_works_for_and_lets_nothing_out_that
     with red_team(Wrong(bundle)) as (_server, client, _mine):
         with pytest.raises(AdversarialLoopError, match="a verdict on 'F-002'; it was asked about 'F-001'"):
             client.run_bypass_verification(finding=bundle.finding("F-001"), round_num=1, defense_summary="", poll_interval=0.02)
+
+
+def job(server: RedTeamServer, mine, body: dict) -> dict:
+    """One job, asked for and waited for as the protocol has it, by a Loop that speaks it by hand."""
+    def sealed(kind: str, what: dict) -> dict:
+        return seal_loop_envelope(payload_type=kind, body=what, sender=mine, recipient=server.identity.public_identity())
+
+    def opened(envelope: dict, kind: str) -> dict:
+        return open_loop_envelope(envelope=envelope, recipient=mine, expected_sender=server.identity.public_identity(), expected_payload_type=kind)["body"]
+
+    assert conforms("job-request.v1.json", body) == [], conforms("job-request.v1.json", body)
+    accepted = opened(server.submit(sealed("drost.loop.job-request.v1", body)), "drost.loop.job-accepted.v1")
+    for _ in range(400):
+        status = opened(server.status(sealed("drost.loop.job-status-request.v1", {"job_id": accepted["job_id"]})), "drost.loop.job-status-response.v1")
+        if status["status"] in ("completed", "failed"):
+            assert conforms("job-status-response.v1.json", status) == [], conforms("job-status-response.v1.json", status)
+            return status
+        threading.Event().wait(0.01)
+    raise AssertionError("the job did not end")
+
+
+def test_a_round_is_asked_about_in_one_job_and_answered_finding_by_finding() -> None:
+    """Loop may ask about one finding, or about every finding of a round in one job. One attack on
+    the whole target then answers for all of them: with one verdict for each, no more and no
+    fewer. An agent that attacks one finding at a time is asked about each in turn, and an agent
+    that can attack the whole target at once is asked once."""
+    bundle = shop_bundle("https://shop.example.test")
+    three = [bundle.finding(finding).to_dict() for finding in ("F-001", "F-002", "F-003")]
+    summaries = {"F-001": "a patch on the sort key", "F-003": "a patch on the upload's description"}
+
+    # An agent with two functions: three calls, each with its own finding and summary, and the job's time shared out.
+    one_at_a_time = Scripted(bundle)
+    with red_team(one_at_a_time) as (server, _client, mine):
+        done = job(server, mine, {"action": "run_bypass_verification", "findings": three, "round": 2, "defense_summaries": summaries, "max_duration_seconds": 900})
+    assert done["status"] == "completed" and "bypass_verdict" not in done
+    assert [(said["finding_id"], said["round"], said["verdict"]) for said in done["bypass_verdicts"]] == [
+        ("F-001", 2, "shield_held"), ("F-002", 2, "shield_held"), ("F-003", 2, "shield_held")]
+    assert [BypassVerdict.from_dict(said).finding_id for said in done["bypass_verdicts"]] == ["F-001", "F-002", "F-003"]
+    assert [(asked.finding.finding_id, asked.defense_summary, asked.max_duration_seconds) for asked in one_at_a_time.asked] == [
+        ("F-001", "a patch on the sort key", 300), ("F-002", "", 300), ("F-003", "a patch on the upload's description", 300)]
+
+    class WholeTarget(Scripted):
+        """One attack for the round. It answers out of order, which is its own affair."""
+        missing: tuple[str, ...] = ()
+        extra = False
+
+        def verify(self, request: Verification) -> BypassVerdict:
+            raise AssertionError("an agent that attacks the whole target at once is not asked finding by finding")
+
+        def verify_round(self, request: RoundVerification) -> list[BypassVerdict]:
+            self.asked.append(request)
+            said = [verdict(finding, request.round, "shield_bypassed" if finding.finding_id == "F-002" else "shield_held", finding.base_url)
+                    for finding in reversed(request.findings) if finding.finding_id not in self.missing]
+            return said + ([verdict(self.bundle.finding("F-004"), request.round, "shield_held", "https://shop.example.test")] if self.extra else [])
+
+    at_once = WholeTarget(bundle)
+    with red_team(at_once) as (server, _client, mine):
+        done = job(server, mine, {"action": "run_bypass_verification", "findings": three, "round": 1, "defense_summaries": summaries, "max_duration_seconds": 900})
+        (asked,) = at_once.asked
+        assert [finding.finding_id for finding in asked.findings] == ["F-001", "F-002", "F-003"]
+        assert (asked.round, asked.defense_summaries, asked.max_duration_seconds) == (1, summaries, 900)
+        # One verdict for each finding, in the order asked about, each a whole verdict of its own.
+        assert [(said["finding_id"], said["verdict"]) for said in done["bypass_verdicts"]] == [("F-001", "shield_held"), ("F-002", "shield_bypassed"), ("F-003", "shield_held")]
+        assert done["bypass_verdicts"][1]["winning_bypass_sequence"]
+
+        # One finding, as before: one verdict, under the old name.
+        single = Scripted(bundle)
+        server.agent = single
+        done = job(server, mine, {"action": "run_bypass_verification", "finding": three[0], "round": 3, "defense_summary": "x"})
+        assert done["bypass_verdict"]["finding_id"] == "F-001" and "bypass_verdicts" not in done
+
+        # What does not leave the red team: a round answered with a finding left out, or with one nobody asked about.
+        left_out, uninvited = WholeTarget(bundle), WholeTarget(bundle)
+        left_out.missing, uninvited.extra = ("F-003",), True
+        for agent in (left_out, uninvited):
+            server.agent = agent
+            failed = job(server, mine, {"action": "run_bypass_verification", "findings": three, "round": 1})
+            assert failed["status"] == "failed" and "one for each, no more and no fewer" in failed["error"], failed
+        # And what is not a request at all: both forms at once, neither, no findings, a finding twice.
+        server.agent = Scripted(bundle)
+        for body, why in (({"finding": three[0], "findings": three}, "one of the two"), ({}, "one of the two"),
+                          ({"findings": []}, "at least one finding"), ({"findings": [three[0], three[0]]}, "names a finding twice")):
+            request = {"action": "run_bypass_verification", "round": 1, **body}
+            assert conforms("job-request.v1.json", request) != []  # the schema refuses it too
+            sealed = seal_loop_envelope(payload_type="drost.loop.job-request.v1", body=request, sender=mine, recipient=server.identity.public_identity())
+            accepted = open_loop_envelope(envelope=server.submit(sealed), recipient=mine, expected_sender=server.identity.public_identity())["body"]
+            for _ in range(400):
+                ask = seal_loop_envelope(payload_type="drost.loop.job-status-request.v1", body={"job_id": accepted["job_id"]}, sender=mine, recipient=server.identity.public_identity())
+                status = open_loop_envelope(envelope=server.status(ask), recipient=mine, expected_sender=server.identity.public_identity())["body"]
+                if status["status"] in ("completed", "failed"):
+                    break
+                threading.Event().wait(0.01)
+            assert status["status"] == "failed" and why in status["error"], (body.keys(), status)
 
 
 def full_exchange() -> HTTPExchange:

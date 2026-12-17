@@ -219,7 +219,7 @@ A run leaves under `state_dir`: `receipts/` (one sealed receipt per finding and 
 
 ## Bring your own red team
 
-Loop does not care whose red team it works with. It asks for two things, and reads what comes back by a fixed structure: attack this application and say what you found, then attack this finding again and say whether the patch held. Any adversarial agent that answers those two requests can drive the loop.
+Loop does not care whose red team it works with. It asks for two things, and reads what comes back by a fixed structure: attack this application and say what you found, then attack what you found again, one finding or a whole round of them in one go, and say of each whether its patch held. Any adversarial agent that answers those two requests can drive the loop.
 
 [RED_TEAM_PROTOCOL.md](RED_TEAM_PROTOCOL.md) is the contract: the three routes a red team serves, how findings and verdicts are structured, and the sealed envelope they travel in. With it come a JSON Schema for every document ([schemas/](schemas)), examples, and the red team's side as a small server that an agent stands behind as two functions ([drost_loop/redteam.py](drost_loop/redteam.py), [examples/red_team_agent.py](examples/red_team_agent.py)).
 
