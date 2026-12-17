@@ -158,7 +158,7 @@ Three optional files give Loop more to work with:
 ### 4. Run
 
 ```bash
-docker build -t drost-loop:0.4.4 .
+docker build -t drost-loop:0.4.5 .
 
 # The workbench: no network, no credentials
 LOOP_SECRETS_DIR=/path/to/secrets docker compose up -d workbench
@@ -210,7 +210,7 @@ Loop's team runs on [Tess Core](https://github.com/drost-ai/tess-core), an open-
 
 ## Status
 
-Version 0.4.4, pre-1.0. The contracts are versioned, and the behaviour described here is covered by the test suite, including runs against a real Sentry platform and gateway. Interfaces may still change before 1.0.
+Version 0.4.5, pre-1.0. The contracts are versioned, and the behaviour described here is covered by the test suite, including runs against a real Sentry platform and gateway. Interfaces may still change before 1.0.
 
 ## License
 
