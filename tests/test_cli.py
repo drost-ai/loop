@@ -196,7 +196,7 @@ def test_what_waits_for_the_operator_is_printed_even_when_another_patch_of_the_f
                for receipt in printed["receipts"])
 
 
-def test_run_stops_before_any_model_when_it_cannot_decide(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_stops_before_any_model_when_it_cannot_decide(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
     monkeypatch.setattr(cli, "SynthesizerEngine", lambda *_args, **_kwargs: pytest.fail("no engine may be started"))
     with StandIn(sentry_match_bin) as standin:
@@ -208,10 +208,53 @@ def test_run_stops_before_any_model_when_it_cannot_decide(tmp_path: Path, sentry
             cli.main(["run", "--config", str(config), "--findings-json", str(bundle)])
         # Without a workbench there is nowhere safe to run what a model chooses.
         config = configuration(tmp_path, standin, sentry_match_bin, "")
-        with pytest.raises(RuntimeError, match="workbench_socket is required"):
-            cli.main(["run", "--config", str(config), "--findings-json", str(bundle)])
+        assert cli.main(["run", "--config", str(config), "--findings-json", str(bundle)]) == 2
+        assert "`workbench_socket` is not set in the configuration." in capsys.readouterr().err
         # A bundle for another target is not this configuration's to act on.
         config = configuration(tmp_path, standin, sentry_match_bin, "/tmp/unused.sock", target_id="another-app")
         with pytest.raises(RuntimeError, match="No active Sentry grant found for target 'another-app'"):
             cli.main(["run", "--config", str(config), "--findings-json", str(bundle)])
         assert not standin.rules and not standin.actions
+
+
+def test_what_a_run_lacks_is_said_in_plain_words_before_it_starts(tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    """A newcomer copies the example configuration, as the quickstart says, and runs. The run lacked
+    its token, the certificates of a red-team controller it did not have, and a credential for the
+    model. It stopped on a traceback for the first two. For the third it did not stop at all: every
+    agent failed, and it ended with exit code 0 and every finding `not_addressed`."""
+    bundle = tmp_path / "bundle.json"
+    with StandIn(sentry_match_bin) as standin:
+        bundle.write_text(json.dumps(only(shop_bundle(standin.url), "F-001").to_dict()))
+        example = json.loads((ROOT / "examples" / "loop-config.example.json").read_text())
+        (tmp_path / "customer.private.json").write_text("{}")
+        (tmp_path / "customer.private.json").chmod(0o600)
+        (tmp_path / "adversarial.public.json").write_text("{}")
+        loose = tmp_path / "loose.token"
+        loose.write_text("t\n")
+        loose.chmod(0o644)
+        as_copied = {**example, "sentry_url": standin.url, "target_url": standin.url, "gateway_url": standin.url, "target_id": "shop-demo",
+                     "sentry_token_file": str(tmp_path / "missing.token"), "providers_yaml": str(ROOT / "providers.yaml"),
+                     "state_dir": str(tmp_path / "state"), "cases_dir": str(tmp_path / "cases"), "workbench_socket": str(tmp_path / "wb.sock"),
+                     "customer_private_identity_file": str(tmp_path / "customer.private.json"),
+                     "adversarial_public_identity_file": str(tmp_path / "adversarial.public.json"),
+                     "adversarial_ca_cert_file": str(tmp_path / "adversarial-ca.pem")}
+        config = tmp_path / "loop-config.json"
+        config.write_text(json.dumps(as_copied))
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        assert cli.main(["run", "--config", str(config), "--findings-json", str(bundle)]) == 2
+        said = capsys.readouterr().err
+        assert "drost-loop: run cannot start." in said and "Traceback" not in said
+        assert f"`sentry_token_file` names {tmp_path / 'missing.token'}, which is not there." in said
+        assert f"`adversarial_ca_cert_file` names {tmp_path / 'adversarial-ca.pem'}, which is not there." in said
+        assert 'To run without one, set `adversarial_server_url` to ""' in said
+        assert "There is no credential for the model provider `openai`: set OPENAI_API_KEY" in said
+        assert standin.previews == 0 and not standin.rules  # nothing was asked of Sentry, and no model of anything
+
+        # A token others can read is refused, and a bundle that is not there is named.
+        config.write_text(json.dumps({**as_copied, "sentry_token_file": str(loose), "adversarial_server_url": ""}))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
+        assert cli.main(["run", "--config", str(config), "--findings-json", str(tmp_path / "no-bundle.json")]) == 2
+        said = capsys.readouterr().err
+        assert f"which others can read. It must be readable by its owner only (`chmod 600 {loose}`)" in said
+        assert f"--findings-json names {tmp_path / 'no-bundle.json'}, which is not there." in said
+        assert "adversarial" not in said and "credential" not in said  # with no controller named, its files are not asked for

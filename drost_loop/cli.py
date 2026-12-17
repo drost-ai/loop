@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import signal
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -89,8 +90,94 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "keygen":
         return _cmd_keygen(args)
     if args.cmd in ("run", "accept", "renew"):
-        return asyncio.run(_cmd_run(args))
+        try:
+            return asyncio.run(_cmd_run(args))
+        except SetupError as err:
+            # What has to be put right before anything can start is said in plain words, with no traceback.
+            print(f"drost-loop: {args.cmd} cannot start.\n" + "\n".join(f"  - {line}" for line in err.problems), file=sys.stderr)
+            return 2
     return 1
+
+
+class SetupError(Exception):
+    """What must be put right before a run can start: every problem that can be seen without starting."""
+
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+_PROVIDER_ENV = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "google": "GEMINI_API_KEY", "kimi": "KIMI_API_KEY", "codex": "OPENAI_API_KEY"}
+
+
+def _preflight(cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    """Look at everything a run needs that can be looked at before it starts, and say all of what is missing at once.
+
+    A run that lacks its token, its red-team certificates or its model credential once stopped on a traceback, or
+    worse did not stop: with no credential for the model every agent failed, and the run ended with exit code 0
+    and every finding `not_addressed`."""
+    problems: list[str] = []
+    for key in ("target_id", "sentry_url", "sentry_token_file", "gateway_url", "state_dir", "cases_dir", "providers_yaml", "workbench_socket"):
+        if not str(cfg.get(key) or "").strip():
+            problems.append(f"`{key}` is not set in the configuration.")
+
+    def named(key: str, what: str, private: bool = False) -> None:
+        raw = str(cfg.get(key) or "").strip()
+        if not raw:
+            return
+        path = Path(raw)
+        try:
+            mode = os.stat(path).st_mode
+            with open(path, "rb"):
+                pass
+        except FileNotFoundError:
+            problems.append(f"`{key}` names {path}, which is not there. It is {what}.")
+            return
+        except PermissionError:
+            problems.append(f"`{key}` names {path}, which this user (uid {os.getuid()}) cannot read. It is {what}. In the container Loop runs as "
+                            "uid 10001: the files of the secrets directory must be readable by it (`chown -R 10001:10001 <secrets dir>`).")
+            return
+        if private and mode & (stat.S_IRWXG | stat.S_IRWXO):
+            problems.append(f"`{key}` names {path}, which others can read. It must be readable by its owner only (`chmod 600 {path}`).")
+
+    named("sentry_token_file", "the token of the Sentry principal Loop acts as: one that holds a standing grant on the target", private=True)
+    named("providers_yaml", "the description of the model providers (the image has one at /etc/drost-loop/providers.yaml)")
+    named("provider_api_key_file", "the model provider's API key", private=True)
+    named("operator_notes_file", "the operator's notes")
+    named("benign_samples_file", "the operator's legitimate requests")
+    named("api_schema_file", "the application's API description")
+
+    # The red team's controller is optional. Named and not reachable for want of a file, it is a mistake, and the
+    # way to do without it is said: the example configuration names one, and a first run has none.
+    controller = str(cfg.get("adversarial_server_url") or "").strip()
+    identities = [key for key in ("customer_private_identity_file", "adversarial_public_identity_file") if str(cfg.get(key) or "").strip()]
+    needs_controller = bool(getattr(args, "discover", None) or getattr(args, "remote_attempt_dir", None))
+    if controller and len(identities) == 2:
+        before = len(problems)
+        named("customer_private_identity_file", "this side's identity for the sealed transport (`drost-loop keygen --role customer`)", private=True)
+        named("adversarial_public_identity_file", "the red team's public identity for the sealed transport")
+        named("adversarial_ca_cert_file", "the certificate authority of the red team's controller")
+        named("adversarial_client_cert_file", "this side's client certificate for the red team's controller")
+        named("adversarial_client_key_file", "the key of that client certificate")
+        if len(problems) > before and not needs_controller:
+            problems.append("`adversarial_server_url` names a red-team controller, which those files are for. To run without one, set "
+                            "`adversarial_server_url` to \"\": patches are then installed and reported `enforced_unverified`, because nothing attacks them again.")
+
+    for flag, what in (("findings_json", "--findings-json"), ("sealed_envelope", "--sealed-envelope")):
+        raw = getattr(args, flag, None)
+        if raw and not Path(raw).is_file():
+            problems.append(f"{what} names {raw}, which is not there.")
+
+    if args.cmd != "renew":  # renewing a patch asks no model anything
+        provider = str(cfg.get("provider", "openai")).strip()
+        env_var = str(cfg.get("provider_api_key_env") or _PROVIDER_ENV.get(provider, "")).strip()
+        has_file = bool(str(cfg.get("provider_api_key_file") or "").strip())
+        has_auth = bool(str(cfg.get("provider_auth_path") or cfg.get("codex_auth_path") or "").strip())
+        if env_var and not has_file and not has_auth and not os.environ.get(env_var, "").strip():
+            problems.append(f"There is no credential for the model provider `{provider}`: set {env_var} in the environment "
+                            "(with Compose, in the shell that runs `docker compose run`), or name a key file as `provider_api_key_file`.")
+    if problems:
+        raise SetupError(problems)
 
 
 async def _cmd_workbench(args: argparse.Namespace) -> int:
@@ -163,6 +250,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     for name in ("discover", "remote_attempt_dir", "sealed_envelope", "findings_json", "resume", "discovery_seconds", "bypass_seconds"):
         if not hasattr(args, name):
             setattr(args, name, None)
+    _preflight(cfg, args)
 
     sentry = SentryClient(
         cfg["sentry_url"],

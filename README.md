@@ -121,6 +121,19 @@ Security tooling earns trust by saying where it stops.
 
 ## Quickstart
 
+### Before you start
+
+A run needs four things. Loop checks for them and says in plain words what is missing before it starts.
+
+| What | Why | Where |
+|---|---|---|
+| A Drost Sentry in front of the application | Sentry enforces what Loop builds. The application is a target on it, and Loop acts as a principal that holds a standing grant on that target. | [Drost Sentry](https://github.com/drost-ai/sentry), and [what Loop needs of it](ARCHITECTURE.md#7-what-loop-needs-of-drost-sentry) |
+| That principal's token, in a file | Loop asks Sentry for everything under it. | `sentry_token_file`, readable by its owner only |
+| A findings bundle | The exploits to shield, and the legitimate requests that must keep working. Drost Adversarial writes one, and the format is an open contract. | [ARCHITECTURE.md](ARCHITECTURE.md#61-shared-with-drost-adversarial), section 6.1 |
+| A key for a model provider | The team of agents runs on it. | An environment variable, or `provider_api_key_file` |
+
+Docker with Compose runs the two containers.
+
 ### 1. Install and test
 
 ```bash
@@ -130,9 +143,11 @@ uv sync
 uv run pytest -v
 ```
 
-The tests run the whole loop on the real [Tess Core](https://github.com/drost-ai/tess-core) runtime with scripted models, and decide with Sentry's real matcher. They build `sentry-match` from a Sentry checkout beside this repository (Go required), or use the one named by `SENTRY_MATCH_BIN`. `tests/test_real_sentry.py` goes further and runs the loop against a real Sentry platform and gateway started from that checkout (or the one at `SENTRY_REPO`).
+The tests run the whole loop on the real [Tess Core](https://github.com/drost-ai/tess-core) runtime with scripted models, and decide with Sentry's real matcher. They build `sentry-match` from a Sentry checkout beside this repository (Go required), or use the one named by `SENTRY_MATCH_BIN`. With neither, the tests that need the matcher are skipped, which is most of them. `tests/test_real_sentry.py` goes further and runs the loop against a real Sentry platform and gateway started from that checkout (or the one at `SENTRY_REPO`).
 
 ### 2. Generate identities for the transport
+
+Only for a run that talks to a Drost Adversarial controller. A run from a bundle in a file needs none.
 
 ```bash
 uv run drost-loop keygen --role customer --out-dir ./secrets
@@ -143,7 +158,17 @@ uv run drost-loop keygen --role adversarial --out-dir ./secrets
 
 Loop runs on the model providers Tess Core supports, set in [providers.yaml](providers.yaml): `openai`, `anthropic`, `google`, `kimi` and `codex`, through `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `KIMI_API_KEY`, a `provider_api_key_file` or a `provider_auth_path`.
 
-Copy [examples/loop-config.example.json](examples/loop-config.example.json) into your secrets directory and set `target_id`, `target_url`, `gateway_url` and `sentry_url`. The `team_*` keys size the team, and `on_exhausted_bypass` is `keep` or `revoke`.
+Everything a run reads goes in one secrets directory, which the container mounts read-only at `/run/loop-secrets`: the configuration, Sentry's token, and the findings bundle.
+
+Copy [examples/loop-config.example.json](examples/loop-config.example.json) into it as `loop-config.json`, and set:
+
+- `target_id`, `target_url`, `gateway_url` and `sentry_url`: the target as Sentry names it, the application's address, the gateway's address, and Sentry's API.
+- `sentry_token_file`: the token of Loop's principal on Sentry, as a path in the container (the example has `/run/loop-secrets/synthesizer.token`). The file must be readable by its owner only (`chmod 600`). `grant_id` may stay empty: Loop finds the target's active grant itself.
+- `adversarial_server_url`: set it to `""` for a run without a red-team controller. The example names one, and the certificates it needs with it.
+
+In the container Loop runs as uid 10001. On Linux the files of the secrets directory must be readable by that user: `sudo chown -R 10001:10001 /path/to/secrets`.
+
+The `team_*` keys size the team, and `on_exhausted_bypass` is `keep` or `revoke`.
 
 Three optional files give Loop more to work with:
 
@@ -171,7 +196,9 @@ docker compose run --rm synthesizer \
   --findings-json /run/loop-secrets/findings-bundle.json
 ```
 
-The image builds `sentry-match` from Sentry (`SENTRY_REF`), and the build fails if it lacks what Loop relies on. Build it from the Sentry you have deployed: a run stops if the target's Sentry decides bodies with another matcher than the image's. Paired with a Drost Adversarial controller over mutual TLS, pass `--discover` (or `--remote-attempt-dir <dir>`) to run discovery first; every enforced patch is then attacked again. Without a controller, patches are installed and reported `enforced_unverified`.
+The image builds `sentry-match` from Sentry's repository (`--build-arg SENTRY_REF=<branch or tag>`, `main` by default), and the build fails if it lacks what Loop relies on. Build it from the Sentry you have deployed: a run stops if the target's Sentry decides bodies with another matcher than the image's.
+
+The synthesizer joins an existing Docker network, on which it reaches Sentry's API: the one named by `LOOP_SENTRY_NETWORK`, or `drost-sentry-api`. Where Sentry runs under Compose on the same host, name its network. Where Sentry's API is reached another way, an empty network will do: `docker network create drost-sentry-api`. Paired with a Drost Adversarial controller over mutual TLS, pass `--discover` (or `--remote-attempt-dir <dir>`) to run discovery first; every enforced patch is then attacked again. Without a controller, patches are installed and reported `enforced_unverified`.
 
 ### 5. Afterwards
 
