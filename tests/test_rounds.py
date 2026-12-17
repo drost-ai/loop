@@ -277,6 +277,32 @@ def test_a_denial_by_another_way_of_the_same_patch_is_not_the_cost_that_was_acce
         assert receipt.final_state == state, receipt.notes
 
 
+def test_a_request_denied_under_an_accepted_patch_is_not_held_against_a_narrower_one_beside_it(
+        tmp_path: Path, sentry_match_bin: str) -> None:
+    """A finding has a free signature patch and a wider allowlist whose cost the operator accepts,
+    both in force at once. A request denied under the accepted cost may also match the narrower
+    signature patch: it is denied at the gateway by the operator's accepted choice either way, and
+    does not keep the finding from being verified."""
+    narrow = defence("sqli_items_narrow", "G-001", ["F-001"], "loop.sqli_items_narrow", SORT_SHAPE,
+                     {**SORT_SHAPE, "query": [{"name": "sort", "op": "contains", "value": "_"}]})
+    strict = defence("sqli_items_strict", "G-001", ["F-001"], "loop.sqli_items_strict", SORT_SHAPE,
+                     {**SORT_SHAPE, "query": [{"name": "sort", "op": "not_equals", "value": "name"}]},
+                     costs=[{"denies": "every sort order except `name`", "reason": "strict allowlist", "samples": ["operator:0"]}])
+    shown = (HTTPExchange(method="GET", path="/api/items", raw_query="sort=rating"),)
+    both_match = HTTPExchange(method="GET", path="/api/items", raw_query="sort=price_desc")
+    files = {"defenses/sqli_items_narrow.json": narrow, "defenses/sqli_items_strict.json": strict}
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
+                             programs=small_team(("F-001",), files), operator_benign=shown, accept_availability_costs=True,
+                             verifier=lambda p, round_, spec, url=standin.url: reporting(both_match)(p, round_, spec, url))
+    receipt = run.receipts["F-001"]
+    (denial,) = receipt.validations[0].legitimate_denials
+    assert set(denial.denied_by) == {"sqli_items_narrow@1", "sqli_items_strict@1"}
+    assert denial.accepted == ("sqli_items_strict@1",)
+    assert receipt.final_state == "enforced_verified", receipt.notes
+
+
 # ------------------------------------------------------------------ what got past, and what only looked
 
 def test_a_signed_read_of_what_can_no_longer_be_stored_is_not_a_way_past(tmp_path: Path, sentry_match_bin: str) -> None:

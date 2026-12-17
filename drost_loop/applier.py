@@ -1567,9 +1567,12 @@ class LoopApplier:
         now, and that nobody accepted: from the latest validation of every finding, since the
         report of a denial comes with whichever finding was being attacked when it was seen."""
         current = {f"{inst.spec.name}@{inst.spec.revision}" for inst in enforced}
+        in_force = {f"{inst.spec.name}@{inst.spec.revision}" for inst in run.installed.values() if inst.state == ENFORCED}
         out = []
         for items in run.validations.values():
             for denial in (items[-1].legitimate_denials if items else ()):
+                if any(name in in_force for name in denial.accepted):
+                    continue
                 if names := [name for name in denial.denied_by if name in current and name not in denial.accepted]:
                     out.append(f"{denial.request}, denied by {', '.join('`' + name.split('@')[0] + '`' for name in names)} "
                                f"(reported while {items[-1].finding_id} was attacked in round {items[-1].round})")
