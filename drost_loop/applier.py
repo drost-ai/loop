@@ -228,6 +228,33 @@ class Run:
     replacing: set[str] = field(default_factory=set)
 
 
+def _ways(predicate: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The ways a predicate's body clause can match, where it has more than one: each with the
+    predicate that keeps only that way.
+
+    Everything else in a predicate is joined by AND, and narrows it. A body clause matches when
+    one of its literals occurs, or its pattern matches, or its conditions on fields hold in the
+    group for the body's encoding: those are alternatives, and a request denied by one is not
+    denied for the reason of another. Groups that hold the same fields to the same rules in
+    different encodings are one way: the same rule, wherever the field is carried. A clause with
+    one way gives none here: whatever it matches, it matches by that."""
+    body = predicate.get("body") or {}
+    found: list[tuple[str, dict[str, Any]]] = []
+    for literal in body.get("literals") or []:
+        found.append(("literal:" + json.dumps(literal, sort_keys=True), {"literals": [literal]}))
+    if body.get("pattern"):
+        found.append(("pattern:" + json.dumps(body["pattern"], sort_keys=True), {"pattern": body["pattern"]}))
+    for group in ("multipart", "json", "form"):
+        if body.get(group):
+            rules = sorted(json.dumps({("name" if key == "path" else key): value for key, value in condition.items() if value not in (None, False, "")},
+                                      sort_keys=True) for condition in body[group])
+            found.append(("fields:" + json.dumps(rules), {group: body[group]}))
+    if len({way for way, _only in found}) < 2:
+        return []
+    kept = {key: value for key, value in body.items() if key not in ("literals", "pattern", "multipart", "json", "form")}
+    return [(way, {**predicate, "body": {**kept, **only}}) for way, only in found]
+
+
 def _on_these(action_ids: Iterable[str], enforced: Iterable[Installed]) -> bool:
     """Whether a verdict reached against these actions is a verdict on the patches that are enforced
     now: each is the action in force or one it renewed, and every patch in force is among them."""
@@ -537,6 +564,13 @@ class LoopApplier:
         stops = self._stops(inst, finding)
         return bool(stops) and not stops & self._causes(run, finding)
 
+    @staticmethod
+    def _owed(run: Run) -> set[str]:
+        """The findings whose last validation is no verdict: the attack was not made or gave no answer
+        (`not_validated`), or was cut short before it was complete (`inconclusive`). Neither says
+        that the patch held or that it did not."""
+        return {finding for finding, items in run.validations.items() if items and items[-1].verdict in (VALIDATION_NOT_RUN, "inconclusive")}
+
     def _attackable(self, run: Run, findings: list[str]) -> list[str]:
         """Of these findings, the ones to attack now. A finding is not attacked while a patch that
         waits for the operator is the only one of its patches that stops some request of its proof,
@@ -585,7 +619,11 @@ class LoopApplier:
             base = set(run.installed) if run.round == 1 else went_in(run.result.changed)
         else:
             base = set()
-        wanted = set(run.pending or []) | set(self._enforced_findings(run.installed, base | fresh))
+        # And what the run still owes a verdict: taken up again, or sent on by the operator's acceptance of a
+        # patch, it attacks again what its last attempt left undecided. Where there is nobody to attack, nothing
+        # is owed that asking again would settle.
+        can_attack = self.custom_bypass_verifier is not None or self.adversarial is not None
+        wanted = set(run.pending or []) | set(self._enforced_findings(run.installed, base | fresh)) | (self._owed(run) if can_attack else set())
         run.pending = [finding for finding in self._enforced_findings(run.installed, set(run.installed))
                        if finding in wanted and not self._counted(run, finding)]
         while True:
@@ -630,7 +668,7 @@ class LoopApplier:
                 await self._bring_up(run)
             run.round += 1
             # What the revision changed is attacked, and with it what an earlier round left without a verdict.
-            owed = {finding for finding, items in run.validations.items() if items and items[-1].verdict == VALIDATION_NOT_RUN}
+            owed = self._owed(run)
             run.pending = [finding for finding in self._enforced_findings(run.installed, set(run.installed))
                            if finding in owed or finding in self._enforced_findings(run.installed, went_in(run.result.changed))]
             self._checkpoint(phase="validate")
@@ -1421,37 +1459,77 @@ class LoopApplier:
         that a patch of the run is there to stop: to deny it is what the patch is for, whatever
         the request looks like to somebody who sends it without meaning harm.
 
-        A defence may have said that it denies a request, and the operator accepted that: such a
-        denial is recorded as accepted, and not held against the defence again."""
+        A defence may have said what its patch denies, and the operator accepted that. A request the
+        patch denies for the same reason is that cost, and is recorded as accepted: it is not held
+        against the defence again. The same reason, and not the same bytes: a live request never
+        has the boundary, the wording or the object id of the sample the cost was declared with.
+        The reason is how the patch comes to deny the request (`_denials`): by which of the ways
+        its body clause can match, or, where it could not decide the request, for what cause. A
+        request denied in a way no declared request was denied is another cost, which nobody
+        accepted, and is held against the defence."""
         faults = [exchange.wire_fault() or self._own_proof(run, exchange) for exchange in reported]
         usable = [(at, exchange) for at, exchange in enumerate(reported) if not faults[at]]
         denied_by: dict[int, list[str]] = {at: [] for at, _exchange in usable}
         accepted: dict[int, list[str]] = {at: [] for at, _exchange in usable}
         samples = [exchange.sample(f"reported:{at}") for at, exchange in usable]
-        declared = {label: exchange.wire_identity() for label, exchange in run.engagement.project.trial().benign} if samples else {}
+        tried = run.engagement.project.trial() if samples else None
+        declared = {label: exchange for label, exchange in [*tried.benign, *((label, exchange) for label, exchange, _n in tried.traffic)]} if tried else {}
         for inst in run.installed.values():
             if inst.state != ENFORCED or not samples:
                 continue
+            agreed = bool(inst.spec.availability_costs) and self._costs_accepted(inst.spec)
+            # The requests the defence declared as its cost are put to the patch beside the reported ones: how the
+            # patch denies each of them is what the operator accepted.
+            costs = [declared[label].sample(f"cost:{n}") for n, label in enumerate(sorted(inst.spec.cost_samples())) if label in declared] if agreed else []
             try:
-                report = await self.synthesizer.matcher.evaluate(inst.spec.virtual_patch.predicate, samples, target=self.bundle.target_id)
+                denials = await self._denials(inst.spec.virtual_patch.predicate, samples + costs)
             except Exception:  # noqa: BLE001  not knowing which patch denied it is said, not guessed
                 continue
-            if not report.valid:
+            if denials is None:
                 continue
-            agreed = bool(inst.spec.availability_costs) and self._costs_accepted(inst.spec)
-            costs = {declared[label] for label in inst.spec.cost_samples() if label in declared} if agreed else set()
+            agreed_to = set().union(*(how for label, how in denials.items() if label.startswith("cost:")))
             # A patch with no condition but the route denies by the route alone: what the operator accepted of it
             # is that the route is closed, and every request it denies is that cost.
             whole_route = agreed and bool(route_block(inst.spec.virtual_patch.predicate))
-            for result in report.results:
-                if result.matched:
-                    at = int(result.label.split(":")[1])
+            for label, how in denials.items():
+                if label.startswith("reported:"):
+                    at = int(label.split(":")[1])
                     denied_by[at].append(f"{inst.spec.name}@{inst.spec.revision}")
-                    if whole_route or reported[at].wire_identity() in costs:
+                    if whole_route or how & agreed_to:
                         accepted[at].append(f"{inst.spec.name}@{inst.spec.revision}")
         return tuple(LegitimateDenial(request=f"{exchange.method} {exchange.path}", denied_by=tuple(denied_by.get(at, ())), unusable=faults[at],
                                       accepted=tuple(accepted.get(at, ())), exchange=None if faults[at] else exchange)
                      for at, exchange in enumerate(reported))
+
+    async def _denials(self, predicate: dict[str, Any], samples: list[dict[str, Any]]) -> dict[str, frozenset[str]] | None:
+        """Of these requests, the ones the patch denies, each with how it comes to: None when the
+        matcher does not take the predicate.
+
+        A request the patch could not decide, and denies for that, is denied for the causes the
+        matcher gives (too long to search, an encoding the clause has no rule for). One it matches
+        outright is denied by a way its body clause can match (`_ways`): where the clause has
+        several, each is put to the matcher alone, and the request is denied by those that match
+        it. Two requests are denied for the same reason when they share one."""
+        evaluate, target = self.synthesizer.matcher.evaluate, self.bundle.target_id
+        report = await evaluate(predicate, samples, target=target)
+        if not report.valid:
+            return None
+        outright = {result.label for result in report.results if result.matched and result.outcome == "match"}
+        how: dict[str, set[str]] = {result.label: {f"undecided:{reason}" for reason in result.reasons} or {"undecided"}
+                                    for result in report.results if result.matched and result.label not in outright}
+        how.update({label: set() for label in outright})
+        ways = _ways(predicate)
+        for way, alone in ways:
+            part = await evaluate(alone, [sample for sample in samples if sample["label"] in outright], target=target)
+            if not part.valid:  # the way cannot be asked about alone: nothing is said to be the same reason by it
+                continue
+            for result in part.results:
+                if result.outcome == "match":
+                    how[result.label].add(way)
+        if not ways:
+            for label in outright:
+                how[label].add("the rule")
+        return {label: frozenset(reasons) for label, reasons in how.items()}
 
     def _own_proof(self, run: Run, exchange: HTTPExchange) -> str:
         """Why a request reported as legitimate use is no such thing: it is a request of a finding's

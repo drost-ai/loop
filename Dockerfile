@@ -55,6 +55,7 @@ RUN chmod 0755 /usr/local/bin/sentry-match \
     && /usr/local/bin/sentry-match -features | grep -q '"body_stream"' \
     && /usr/local/bin/sentry-match -features | grep -q '"field_length"' \
     && /usr/local/bin/sentry-match -features | grep -q '"field_negation"' \
+    && /usr/local/bin/sentry-match -features | grep -q '"json_lone_surrogate"' \
     && /usr/local/bin/sentry-match -features | grep -q '"path_case_insensitive"'
 COPY providers.yaml /etc/drost-loop/providers.yaml
 

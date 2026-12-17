@@ -31,6 +31,7 @@ REQUIRED_FEATURES = (
     "field_length",
     "field_negation",
     "indeterminate_reason",
+    "json_lone_surrogate",
     "path_case_insensitive",
     "query_map_encoding",
 )

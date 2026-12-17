@@ -6,15 +6,18 @@ finding verified.
 """
 from __future__ import annotations
 
+import base64
 import dataclasses
 from pathlib import Path
 
 import pytest
 
+from drost_loop import variants
 from drost_loop.contracts import HTTPExchange
 
 from .helpers import StandIn, shop_bundle
-from .test_engagement import COMMENT_SPLIT, SORT_SHAPE, SORT_SIGNATURE, UPLOAD_DETECT, UPLOAD_FIELD, defence, run_engagement
+from .test_engagement import UPLOAD as UPLOAD_ROUTE
+from .test_engagement import COMMENT_SPLIT, SORT_SHAPE, SORT_SIGNATURE, UPLOAD_COST, UPLOAD_DETECT, UPLOAD_FIELD, UPLOAD_LITERAL, defence, run_engagement
 from .test_engagement_outcomes import ONE_READER, SHAPED, engage, only, small_team, verdict
 
 UPLOAD = {"defenses/sqli_upload_description.json": defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description",
@@ -193,29 +196,85 @@ def test_a_request_of_a_findings_own_proof_is_not_legitimate_use_that_was_denied
     assert run.summary["legitimate_use_tested"]["requests"] == 1  # and it does not stand for legitimate use from now on
 
 
-def test_a_denial_the_operator_accepted_is_not_held_against_the_patch_again(tmp_path: Path, sentry_match_bin: str) -> None:
-    """The defence said that it denies a request, and the operator accepted that. The red team then
-    reports that very request as legitimate use that was denied. It is, and it was accepted."""
+def test_a_denial_for_the_reason_the_operator_accepted_is_not_held_against_the_patch_again(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The defence said what its patch denies, with a request that shows it, and the operator
+    accepted that. The red team then reports requests denied by that rule. None of them is the
+    sample byte for byte: a live request has its own values, its own multipart boundary, its own
+    object id. They are the cost that was accepted all the same, and a finding that held is not
+    kept from being verified for them."""
     both = ["F-001", "F-002"]
     exact = {**SORT_SHAPE, "query": [{"name": "sort", "op": "not_equals", "value": "name"}]}
     closing = defence("sqli_items_sort", "G-001", both, "loop.sqli_items_sort", SORT_SHAPE, exact,
                       costs=[{"denies": "every sort order but `name`", "reason": "the column list is not known", "samples": ["benign:F-002:0"]}])
-    other = HTTPExchange(method="GET", path="/api/items", raw_query="sort=created_at")
-    for name, more, state in (("accepted", (), "enforced_verified"), ("not accepted", (other,), "enforced_unverified")):
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), *both)
+        the_sample = dataclasses.replace(bundle.finding("F-002").benign_controls[0], headers={"User-Agent": "a browser"})
+        another_value = HTTPExchange(method="GET", path="/api/items", raw_query="sort=created_at")
+        run = run_engagement(tmp_path, standin, sentry_match_bin, bundle, shape=ONE_READER,
+                             programs=small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": closing}),
+                             verifier=lambda p, round_, spec: reporting(the_sample, another_value)(p, round_, spec, standin.url),
+                             accept_availability_costs=True)
+    receipt = run.receipts["F-001"]
+    assert [(item.denied_by, item.accepted) for item in receipt.validations[0].legitimate_denials] == [(("sqli_items_sort@1",), ("sqli_items_sort@1",))] * 2
+    assert receipt.validations[0].note.count("GET /api/items by `sqli_items_sort` (a cost the operator accepted)") == 2
+    assert "a patch of this finding denies what the red team reports as legitimate use" not in receipt.notes
+    assert receipt.final_state == "enforced_verified" and run.receipts["F-002"].final_state == "enforced_verified", receipt.notes
+    assert [item.verdict for item in receipt.validations] == ["shield_held"]  # and no revision was called for it
+
+
+def test_a_denial_for_another_reason_than_the_one_accepted_is_still_held_against_the_patch(tmp_path: Path, sentry_match_bin: str) -> None:
+    """The operator accepted that the patch denies uploads too large to search. That is not an
+    acceptance of everything the patch denies: an ordinary small upload whose description
+    happens to name what the patch looks for is denied by the rule itself, which is another
+    cost, and nobody accepted that one."""
+    files = {"defenses/sqli_upload_description.json": defence("sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description",
+                                                              UPLOAD_DETECT, UPLOAD_LITERAL, costs=UPLOAD_COST)}
+    for name, state in (("too large again", "enforced_verified"), ("denied by the rule", "enforced_unverified")):
         with StandIn(sentry_match_bin) as standin:
-            bundle = only(shop_bundle(standin.url), *both)
-            accepted = dataclasses.replace(bundle.finding("F-002").benign_controls[0], headers={"User-Agent": "a browser"})
-            run = run_engagement(tmp_path / name, standin, sentry_match_bin, bundle, shape=ONE_READER,
-                                 programs=small_team(("F-001", "F-002"), {"defenses/sqli_items_sort.json": closing}),
-                                 verifier=lambda p, round_, spec, reported=(accepted, *more), url=standin.url: reporting(*reported)(p, round_, spec, url),
+            bundle = only(shop_bundle(standin.url), "F-003")
+            control = bundle.finding("F-003").benign_controls[0]
+            words = base64.b64decode(control.body_base64)
+            # Another large upload than the declared one: other words, the same reason for the denial.
+            large = variants.large_upload(dataclasses.replace(control, body_base64=base64.b64encode(words.replace(b"sunset at the beach", b"a walk in the hills")).decode()), 65536)
+            # A small upload whose description is about the function the patch looks for.
+            prose = dataclasses.replace(control, body_base64=base64.b64encode(words.replace(b"sunset at the beach", b"notes on pg_sleep in tests")).decode())
+            reported = large if name == "too large again" else prose
+            run = run_engagement(tmp_path / name.replace(" ", "-"), standin, sentry_match_bin, bundle, shape=ONE_READER, programs=small_team(("F-003",), files),
+                                 verifier=lambda p, round_, spec, reported=reported, url=standin.url: reporting(reported, finding="F-003")(p, round_, spec, url),
                                  accept_availability_costs=True)
-        receipt = run.receipts["F-001"]
-        denials = receipt.validations[0].legitimate_denials
-        assert (denials[0].denied_by, denials[0].accepted) == (("sqli_items_sort@1",), ("sqli_items_sort@1",))
-        assert "GET /api/items by `sqli_items_sort` (a cost the operator accepted)" in receipt.validations[0].note
-        assert ("a patch of this finding denies what the red team reports as legitimate use" in receipt.notes) == bool(more)
-        # A request the defence did not say it denies is another matter: that one is held against it.
-        assert receipt.final_state == state and run.receipts["F-002"].final_state == state, receipt.notes
+        receipt = run.receipts["F-003"]
+        (denial,) = receipt.validations[0].legitimate_denials
+        assert denial.denied_by == ("sqli_upload_description@1",) and denial.accepted == (("sqli_upload_description@1",) if state == "enforced_verified" else ())
+        assert receipt.final_state == state, receipt.notes
+        assert ("a patch of this finding denies what the red team reports as legitimate use" in receipt.notes) == (state == "enforced_unverified")
+
+
+def test_a_denial_by_another_way_of_the_same_patch_is_not_the_cost_that_was_accepted(tmp_path: Path, sentry_match_bin: str) -> None:
+    """A body clause matches when one of its literals occurs: two literals are two ways to be
+    denied. The operator was shown a request denied by the first, and accepted that. A request
+    denied by the first again is that cost. One denied by the second is a cost nobody was shown."""
+    two = {**UPLOAD_ROUTE, "body": {**UPLOAD_LITERAL["body"], "literals": [{"text": "pg_sleep", "ascii_case_insensitive": True},
+                                                                      {"text": "waitfor delay", "ascii_case_insensitive": True}]}}
+    with StandIn(sentry_match_bin) as standin:
+        control = only(shop_bundle(standin.url), "F-003").finding("F-003").benign_controls[0]
+
+    def described(words: str) -> HTTPExchange:
+        return dataclasses.replace(control, body_base64=base64.b64encode(base64.b64decode(control.body_base64).replace(b"sunset at the beach", words.encode())).decode())
+
+    shown = described("notes on pg_sleep in tests")
+    files = {"defenses/sqli_upload_description.json": defence(
+        "sqli_upload_description", "G-001", ["F-003"], "loop.sqli_upload_description", UPLOAD_DETECT, two,
+        costs=[*UPLOAD_COST, {"denies": "a description that names pg_sleep", "reason": "the text is the attack's", "samples": ["operator:0", "operator-large:0"]}])}
+    for name, words, state in (("the way that was shown", "pg_sleep, once more", "enforced_verified"), ("the other way", "why waitfor delay is slow", "enforced_unverified")):
+        reported = described(words)
+        with StandIn(sentry_match_bin) as standin:
+            run = run_engagement(tmp_path / name.replace(" ", "-"), standin, sentry_match_bin, only(shop_bundle(standin.url), "F-003"), shape=ONE_READER,
+                                 programs=small_team(("F-003",), files), operator_benign=(shown,), accept_availability_costs=True,
+                                 verifier=lambda p, round_, spec, reported=reported, url=standin.url: reporting(reported, finding="F-003")(p, round_, spec, url))
+        receipt = run.receipts["F-003"]
+        (denial,) = receipt.validations[0].legitimate_denials
+        assert denial.denied_by == ("sqli_upload_description@1",) and bool(denial.accepted) == (state == "enforced_verified"), denial
+        assert receipt.final_state == state, receipt.notes
 
 
 # ------------------------------------------------------------------ what got past, and what only looked
@@ -439,6 +498,72 @@ def test_a_finding_left_without_a_verdict_is_attacked_again_in_the_next_round(tm
     assert {finding: receipt.final_state for finding, receipt in run.receipts.items()} == {"F-001": "enforced_verified", "F-002": "enforced_verified"}
     assert [item.verdict for item in run.receipts["F-002"].validations] == ["not_validated", "shield_held"]
     assert run.receipts["F-002"].defense_revision == 1  # its defence was not touched: it was only never looked at
+
+
+def cut_short(standin: StandIn, calls: list, short: tuple[tuple[str, int], ...], bypassed: tuple[tuple[str, int], ...] = ()):
+    """A red team whose attack on `short` is stopped by its own time limit before it is complete,
+    the first time it is made: nothing had got past so far, which is no verdict."""
+    left = set(short)
+
+    def verifier(proof, round_, _spec):
+        at = (proof.finding_id, round_)
+        calls.append(at)
+        said = verdict(proof, round_, "shield_bypassed" if at in bypassed else "shield_held", standin.url)
+        if at in left:
+            left.discard(at)
+            return dataclasses.replace(said, attempt_complete=False)
+        return said
+
+    return verifier
+
+
+def test_a_finding_whose_attack_was_cut_short_is_attacked_again_in_the_next_round(tmp_path: Path, sentry_match_bin: str) -> None:
+    """Round one: one finding is got past, and the attack on another runs into the red team's time
+    limit with nothing past so far. That is `inconclusive`: no verdict, as much as an attack that
+    was never made. The round that follows the revision attacked only what the revision changed,
+    and the other finding ended the run unverified with a patch nobody had got past."""
+    union = {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "union\\s+select", "ascii_case_insensitive": True}]}
+    signature = defence("sqli_items_union", "G-001", ["F-001"], "loop.sqli_items_union", union, union)
+    shaped = defence("sqli_items_union", "G-001", ["F-001"], "loop.sqli_items_union_r2", SORT_SHAPE, SORT_SHAPE)
+    boolean = defence("sqli_items_boolean", "G-001", ["F-002"], "loop.sqli_items_boolean", SORT_SHAPE,
+                      {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "'\\s*or\\s*'", "ascii_case_insensitive": True}]})
+    team = small_team(("F-001", "F-002"), {"defenses/sqli_items_union.json": signature, "defenses/sqli_items_boolean.json": boolean},
+                      revised={"defenses/sqli_items_union.json": shaped})
+    calls: list[tuple[str, int]] = []
+    with StandIn(sentry_match_bin) as standin:
+        run = run_engagement(tmp_path, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-001", "F-002"), shape=ONE_READER, programs=team,
+                             verifier=cut_short(standin, calls, (("F-002", 1),), bypassed=(("F-001", 1),)))
+    assert calls == [("F-001", 1), ("F-002", 1), ("F-001", 2), ("F-002", 2)]
+    assert [item.verdict for item in run.receipts["F-002"].validations] == ["inconclusive", "shield_held"]
+    assert {finding: receipt.final_state for finding, receipt in run.receipts.items()} == {"F-001": "enforced_verified", "F-002": "enforced_verified"}
+    assert run.receipts["F-002"].defense_revision == 1  # its defence was not touched
+
+
+def test_a_run_taken_up_again_attacks_what_it_left_without_a_verdict(tmp_path: Path, sentry_match_bin: str) -> None:
+    """A run ends with one finding's attack cut short and nothing to revise. Taken up again, or
+    sent on when the operator accepts another patch, it attacks that finding again: and it does
+    not attack again a finding whose verdict stands."""
+    union = {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "union\\s+select", "ascii_case_insensitive": True}]}
+    first = defence("sqli_items_union", "G-001", ["F-001"], "loop.sqli_items_union", SORT_SHAPE, union)
+    second = defence("sqli_items_boolean", "G-001", ["F-002"], "loop.sqli_items_boolean", SORT_SHAPE,
+                     {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "'\\s*or\\s*'", "ascii_case_insensitive": True}]})
+    files = {"defenses/sqli_items_union.json": first, "defenses/sqli_items_boolean.json": second}
+    calls: list[tuple[str, int]] = []
+    with StandIn(sentry_match_bin) as standin:
+        team = small_team(("F-001", "F-002"), files)
+        verifier = cut_short(standin, calls, (("F-002", 1),))
+        ended = run_engagement(tmp_path, standin, sentry_match_bin, only(shop_bundle(standin.url), "F-001", "F-002"), shape=ONE_READER, programs=team, verifier=verifier)
+        assert (ended.receipts["F-001"].final_state, ended.receipts["F-002"].final_state) == ("enforced_verified", "enforced_unverified")
+        assert "Its validation reached no verdict (inconclusive" in ended.receipts["F-002"].notes
+        again = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=ended.run_id, shape=ONE_READER, programs=team, verifier=verifier)
+        # Without a red team to ask, nothing is asked, and nothing is renewed for the asking.
+        previews = standin.previews
+        quiet = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=ended.run_id, shape=ONE_READER, programs=team, verifier=None)
+        assert standin.previews == previews
+    assert calls == [("F-001", 1), ("F-002", 1), ("F-002", 1)]
+    assert [item.verdict for item in again.receipts["F-002"].validations] == ["shield_held"]
+    assert (again.receipts["F-001"].final_state, again.receipts["F-002"].final_state) == ("enforced_verified", "enforced_verified")
+    assert quiet.receipts["F-002"].final_state == "enforced_verified"
 
 
 def test_accepting_a_second_defence_after_a_partial_one_exhausts_its_rounds_reattacks_the_finding(
