@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from .contracts import HTTPExchange
 
-USER_AGENT = "DrostLoopVerifier/0.4.7"
+USER_AGENT = "DrostLoopVerifier/0.5.0"
 _DENY = re.compile(r"^deny\b(?:.*?\bpolicy=([A-Za-z0-9_]+))?(?:.*?\brevision=(\d+))?", re.IGNORECASE)
 
 
