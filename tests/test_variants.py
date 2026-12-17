@@ -3,9 +3,23 @@ team did not happen to send."""
 from __future__ import annotations
 
 import base64
+import json
+import urllib.parse
 
 from drost_loop.contracts import HTTPExchange
-from drost_loop.variants import FORM, as_form, as_multipart, large_upload, media_type, parts_of, payload_behind_file, route_key
+from drost_loop.variants import (
+    FORM,
+    LONGER_NAME,
+    as_form,
+    as_multipart,
+    large_upload,
+    longer_name,
+    media_type,
+    other_media,
+    parts_of,
+    payload_behind_file,
+    route_key,
+)
 
 BOUNDARY = "----WebKitFormBoundary7MA4YWxk"
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(range(256))
@@ -148,3 +162,72 @@ def test_a_route_clause_that_ignores_case_covers_a_route_in_whatever_case() -> N
     assert route_covers("/api/upload/{id}", "exact", "/API/UPLOAD/7F3A", fold=True)  # the id's place is a place, in any case
     assert not route_covers("/api/items/{id}", "prefix", "/API/Upload/", fold=True)
     assert other_case("/api/Items/7") == "/API/iTEMS/7" and other_case("/1/2") == "/1/2"
+
+
+# ------------------------------------------------------------------ what real use sends, and the samples did not
+
+UUID_A, UUID_B = "3f2b8c1e-7a4d-4e9b-9c0a-1d2e3f4a5b6c", "9d8c7b6a-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+KEY = f"users/{UUID_A}/{UUID_B}_photo.jpg"
+
+
+def test_a_file_name_is_written_as_people_write_them_wherever_a_request_names_a_file() -> None:
+    """A red team's legitimate file is `photo.jpg`. A rule that holds the name to what was seen denies
+    the first user whose file is called anything else: longer, with a space, an accent, brackets,
+    an emoji. The id that goes before the name, and the extension, are not the user's and stay."""
+    longer = f"users/{UUID_A}/{UUID_B}_photo{LONGER_NAME}.jpg"
+    assert len(LONGER_NAME) >= 24 and " " in LONGER_NAME and "(" in LONGER_NAME and any(ord(c) > 0xFFFF for c in LONGER_NAME) and any(0x7F < ord(c) < 0x800 for c in LONGER_NAME)
+
+    # In a JSON body: the value, and nothing else of the body, byte for byte.
+    raw = '{"object_key": "%s",\n "size": 1.50, "note": "users/readme.txt", "%s_x.jpg": 1}' % (KEY, UUID_A)
+    named = longer_name(HTTPExchange(method="POST", path="/api/objects/confirm", content_type="application/json", body=raw))
+    assert named.body_bytes().decode("utf-8") == raw.replace(KEY, longer) and json.loads(named.body_bytes())["object_key"] == longer
+    # In a form body and in a query: the value, percent-encoded, and the other pairs as they were written.
+    form = longer_name(HTTPExchange(method="POST", path="/api/objects/confirm", content_type=FORM, body=f"a=b+c&object_key={urllib.parse.quote(KEY, safe='')}&d=%7e"))
+    assert form.body_bytes().decode() == f"a=b+c&object_key={urllib.parse.quote(longer, safe='')}&d=%7e"
+    query = longer_name(HTTPExchange(method="GET", path="/api/objects", raw_query=f"key={KEY}&page=2"))
+    assert urllib.parse.parse_qs(query.raw_query) == {"key": [longer], "page": ["2"]} and query.raw_query.endswith("&page=2")
+    assert longer_name(HTTPExchange(method="GET", path="/api/objects", query={"key": KEY, "page": "2"})).query == {"key": longer, "page": "2"}
+    # In an upload: the name of the file itself, whatever it is, and a field that names a stored object.
+    up = longer_name(upload(note=KEY))
+    _boundary, parts = parts_of(up)
+    assert f'filename="scan{LONGER_NAME}.png"'.encode("utf-8") in parts[1].head and parts[1].content == PNG
+    assert parts[0].content.decode("utf-8") == longer and parts[2].content == b"invoice"
+    # A request that names no file gives nothing, and neither does a value that is an id alone, a name with no id before it, or a path.
+    for other in (HTTPExchange(method="GET", path="/api/items", raw_query="sort=name"),
+                  HTTPExchange(method="POST", path="/api/x", content_type="application/json", body=json.dumps({"id": UUID_A, "file": "photo.jpg", "key": f"{UUID_A}.jpg"})),
+                  HTTPExchange(method="GET", path=f"/media/users/{UUID_A}/{UUID_B}_photo.jpg"),
+                  HTTPExchange(method="POST", path="/api/x", content_type="application/json", body="not json " + KEY),
+                  upload(file=None)):
+        assert longer_name(other) is None, other
+
+
+def test_an_upload_is_made_as_other_kinds_of_file_wherever_it_says_what_kind_it_is() -> None:
+    """The red team uploaded an image. A rule that holds the media type to the ones that were seen
+    denies the first video. The type is varied where the request gives it, and only where it is
+    the type of a file: a JSON body is not a file somebody chose."""
+    kinds = {"video": "video/mp4", "audio": "audio/mpeg", "pdf": "application/pdf", "webp": "image/webp"}
+    # A request whose whole body is the file: its own content type, in a header or beside it.
+    for where in ({"content_type": "image/jpeg"}, {"headers": {"Content-Type": "image/jpeg"}}):
+        put = HTTPExchange(method="PUT", path=f"/store/users/{UUID_A}/{UUID_B}_photo.jpg", body_base64=base64.b64encode(PNG).decode(), **where)
+        made = dict(other_media(put))
+        assert {tag: media_type(other)[0] for tag, other in made.items()} == kinds and all(other.body_bytes() == PNG for other in made.values())
+    # Where an API description says what the route takes as a body, those are the kinds, and the one it already is is left out.
+    described = other_media(put, {"image/jpeg", "image/png", "video/mp4", "application/json"})
+    assert [(tag, media_type(other)[0]) for tag, other in described] == [("png", "image/png"), ("mp4", "video/mp4")]
+    # The part of an uploaded file, and no other part.
+    made = dict(other_media(upload()))
+    assert set(made) == set(kinds)
+    _boundary, parts = parts_of(made["video"])
+    assert b"Content-Type: video/mp4" in parts[1].head and b'filename="scan.png"' in parts[1].head and parts[1].content == PNG and parts[0].head == parts_of(upload())[1][0].head
+    # A field that holds the type of a file, in JSON, in a form and in a query.
+    asked = HTTPExchange(method="POST", path="/api/uploads", content_type="application/json", body='{"content_type": "image/png", "accept": "application/json", "name": "a.png"}')
+    assert [json.loads(other.body_bytes()) for _tag, other in other_media(asked)][0] == {"content_type": "video/mp4", "accept": "application/json", "name": "a.png"}
+    assert [other.body_bytes().decode() for _tag, other in other_media(HTTPExchange(method="POST", path="/api/uploads", content_type=FORM, body="content_type=image%2Fpng&n=1"))][3] == "content_type=image%2Fwebp&n=1"
+    assert dict(other_media(HTTPExchange(method="GET", path="/api/uploads/url", raw_query="type=image/png")))["pdf"].raw_query == "type=application%2Fpdf"
+    # A kind it already is gives no variant of that kind; and what is not a file gives none at all.
+    assert "webp" not in dict(other_media(HTTPExchange(method="PUT", path="/store/x", content_type="image/webp", body_base64=base64.b64encode(PNG).decode())))
+    for other in (HTTPExchange(method="POST", path="/api/x", content_type="application/json", body='{"a": "text/html", "b": "application/json"}'),
+                  HTTPExchange(method="POST", path="/api/x", content_type="text/plain", body="hello"),
+                  HTTPExchange(method="PUT", path="/store/x", content_type="image/png"),
+                  upload(file=None)):
+        assert other_media(other) == [], other

@@ -54,7 +54,7 @@ def test_the_project_folder_carries_exact_bytes_and_is_the_synthesizers_alone(tm
     samples = [json.loads(line) for line in (folder / "findings" / "F-003" / "requests.jsonl").read_text().splitlines()]
     # The proof's own requests, and the ones Loop makes from them: what its check tries a defence against.
     assert [sample["label"] for sample in samples] == ["exploit:F-003:0", "exploit-padded:F-003:0", "exploit-as-form:F-003:0",
-                                                       "benign:F-003:0", "benign-large:F-003:0"]
+                                                       "benign:F-003:0", "benign-large:F-003:0", *REAL_USE]
     assert "expect_match" not in samples[0] and samples[3]["expect_match"] is False and "body_base64" in samples[0]
     assert json.loads((folder / "grounding" / "limits.json").read_text())["max_predicate_conditions"] == 8
     brief = (folder / "task.md").read_text()
@@ -266,6 +266,8 @@ FIELD = body(multipart=[DESCRIPTION], form=[DESCRIPTION], on_indeterminate="deny
 WATCH = body(multipart=[DESCRIPTION], form=[DESCRIPTION], on_indeterminate="pass")
 # The same text searched for in the body's bytes, which cannot be decided beyond the inspection limit.
 LITERAL = body(literals=[{"text": "pg_sleep", "ascii_case_insensitive": True}], on_indeterminate="deny")
+# What Loop makes of the upload's legitimate request beyond its size: its file called what people call files, and as other kinds of file.
+REAL_USE = ["benign-name:F-003:0", "benign-type-video:F-003:0", "benign-type-audio:F-003:0", "benign-type-pdf:F-003:0", "benign-type-webp:F-003:0"]
 LARGE = {"availability_costs": [{"denies": "uploads larger than 65536 bytes", "reason": "the gateway cannot decide them", "samples": ["benign-large:F-003:0"]}]}
 
 
@@ -280,6 +282,43 @@ def checked(project: Project, matcher: SentryMatcher, files: dict[str, str], *, 
         places=Places(), revision=1, desired_mode="enforce", duration_seconds=3600, synthesizer_mode="test", bypasses=bypasses, preview=preview,
         taken_rule_names=taken, operator_benign=project.operator_benign, route_content_types=project.route_content_types(),
         operations=project.operations(), route_traffic=project.route_traffic()))
+
+
+def test_a_patch_fitted_to_the_file_the_red_team_happened_to_send_does_not_pass(tmp_path: Path, sentry_match_bin: str) -> None:
+    """A bundle's legitimate upload is one small image with a tidy name. A rule that holds the file's
+    name to names like it, or its type to the types that were seen, passes every request anybody
+    sent and denies the first user whose file is called `holiday (1).jpg` or is a video. Two such
+    patches went in so, and it was the red team that found out, after they were enforced. Loop
+    makes those requests itself, and the patch must let them by or say that it does not."""
+    project = staged(tmp_path, max_predicate_conditions=8, max_body_inspect_bytes=65536)
+    matcher = SentryMatcher(sentry_match_bin)
+
+    def alone(condition: dict, **more):
+        return checked(project, matcher, {"defenses/upload_file.json": defence_file(
+            "upload_file", ["F-003"], patch=body(multipart=[condition], on_indeterminate="pass"), detection=WATCH, **more)}).defenses[0]
+
+    name_as_seen = {"name": "file", "field": "filename", "op": "not_regex", "value": "[a-z0-9_]{1,16}\\.(png|jpg)"}
+    types_as_seen = {"name": "file", "field": "content_type", "op": "not_regex", "value": "image/(png|jpeg)"}
+    fitted = alone(name_as_seen)
+    assert not fitted.ok and "would deny 1 legitimate request(s): benign-name:F-003:0: match" in " | ".join(fitted.problems), fitted.problems
+    fitted = alone(types_as_seen)
+    said = " | ".join(fitted.problems)
+    assert not fitted.ok and "would deny 4 legitimate request(s)" in said and all(f"benign-type-{kind}:F-003:0" in said for kind in ("video", "audio", "pdf", "webp"))
+    # A rule on what is dangerous in a name or a type, and not on what was seen, lets them by.
+    assert "would deny" not in " | ".join(alone({"name": "file", "field": "filename", "op": "regex", "value": "[<>\"\\\\/]|\\.svg$"}).problems)
+    assert "would deny" not in " | ".join(alone({"name": "file", "field": "content_type", "op": "regex", "value": "(?i)svg|html|xml"}).problems)
+    # Where the type has to be held to a list, that is a cost, and the operator is shown the requests that show it.
+    declared = alone(types_as_seen, availability_costs=[{"denies": "an upload that is not a PNG or a JPEG: a video, a sound file, a PDF, a WebP image",
+                                                         "reason": "the route stores what it is given under the type it is given",
+                                                         "samples": [f"benign-type-{kind}:F-003:0" for kind in ("video", "audio", "pdf", "webp")]}])
+    assert "would deny" not in " | ".join(declared.problems) and len(declared.costs_matched) == 4
+    # A patch that denies a request is not asked again about the requests made from it: that denial is the cost, and
+    # it is declared once, by the request that was sent.
+    every_png = {"name": "file", "field": "filename", "op": "regex", "value": "\\.png$"}
+    undeclared = " | ".join(alone(every_png).problems)
+    assert "would deny 2 legitimate request(s): benign:F-003:0: match; benign-large:F-003:0: match." in undeclared, undeclared
+    costly = alone(every_png, availability_costs=[{"denies": "every upload of a PNG", "reason": "for the test", "samples": ["benign:F-003:0", "benign-large:F-003:0"]}])
+    assert "would deny" not in " | ".join(costly.problems), costly.problems
 
 
 def test_the_check_passes_a_whole_set_and_says_what_each_defence_matches(tmp_path: Path, sentry_match_bin: str) -> None:
@@ -303,7 +342,7 @@ def test_the_check_passes_a_whole_set_and_says_what_each_defence_matches(tmp_pat
     assert sort.spec.finding_ids == ("F-001", "F-002") and sort.spec.assumptions == ("sort is a column name",)
     assert sort.matched == {"F-001": [0], "F-002": [0]} and sort.detected == sort.matched
     # Five legitimate requests stand against every patch: the four of the bundle, and the upload grown past the inspection limit.
-    assert sort.offline["F-002"].exploit_exchanges_matched == 1 and sort.offline["F-002"].benign_controls == 5
+    assert sort.offline["F-002"].exploit_exchanges_matched == 1 and sort.offline["F-002"].benign_controls == 10
     assert sort.offline["F-002"].benign_controls_matched == 0 and sort.spec.proof_digests["F-001"] == project.bundle.finding("F-001").digest()
     # A detection rule that watches a route also sees legitimate requests on it: said, not refused.
     idor = by_name["idor_invoices"]
@@ -331,7 +370,7 @@ def test_the_check_passes_a_whole_set_and_says_what_each_defence_matches(tmp_pat
     assert "is installed in simulate mode until the operator accepts the cost" in costly.report()
     # What the check tries a defence against is what the team was given to test with, under the same labels.
     given = [json.loads(line)["label"] for line in project.text("findings/F-003/requests.jsonl").splitlines()]
-    assert given == ["exploit:F-003:0", "exploit-padded:F-003:0", "exploit-as-form:F-003:0", "benign:F-003:0", "benign-large:F-003:0"]
+    assert given == ["exploit:F-003:0", "exploit-padded:F-003:0", "exploit-as-form:F-003:0", "benign:F-003:0", "benign-large:F-003:0", *REAL_USE]
     assert set(upload.answers["patch"]) >= set(given)
 
 

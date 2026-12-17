@@ -88,7 +88,7 @@ Beside the state, a receipt carries what the state does not say: every defence t
 
 **The applier has no model in it.** Scoping to the target and the standing grant, Sentry's impact preview, the simulate-then-enforce sequence, the replays through the gateway and the rollback are all plain code.
 
-**Checked against what the red team did not send.** A patch that only stops the proof as it was recorded does not pass. Loop makes the padded attack, the other encoding and the realistic upload itself. Given your API description, a second route that takes the same field is patched before anyone attacks it.
+**Checked against what the red team did not send.** A patch that only stops the proof as it was recorded does not pass, and neither does one fitted to the one tidy file a red team uploaded. Loop makes the padded attack, the other encoding and the realistic upload itself: larger, with a file name as people write them, and as other kinds of file. Given your API description, a second route that takes the same field is patched before anyone attacks it.
 
 **A patch may not buy its result with your traffic.**
 

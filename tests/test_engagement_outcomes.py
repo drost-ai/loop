@@ -517,7 +517,7 @@ def test_a_denial_of_legitimate_use_belongs_to_the_patch_that_denies_it(tmp_path
     assert "Nothing blocks for this defence until the operator accepts that: `drost-loop accept" in three.notes
     assert [cost["denies"].split(" (")[0] for cost in three.availability_costs] == ["POST /api/upload"] and not three.costs_accepted
     # Only what was on the wire stands for legitimate use from now on: the description of a body does not.
-    assert run.summary["legitimate_use_tested"]["requests"] == 5
+    assert run.summary["legitimate_use_tested"]["requests"] == 10
 
 
 ANY_SORT = {"methods": ["GET"], "route": {"path": {"op": "prefix", "value": "/api/"}}, "query": SORT_SHAPE["query"]}

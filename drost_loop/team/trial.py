@@ -14,11 +14,13 @@ Labels are `<kind>:<finding>:<place in its sequence>`. The kinds:
   binary file part beside its fields), `-padded` (its fields behind a file larger than the
   inspection limit), `-as-form` or `-as-multipart` (its fields in the other form encoding);
 - `benign`, with `-bytes`, `-multipart-bytes` and `-large` (its file grown past the inspection
-  limit); and `operator:<n>`, `operator-large:<n>` for the legitimate requests the operator or
-  the red team supplied beyond the findings' own controls.
+  limit), `-name` (its file names as people write them) and `-type-<kind>` (its file as another
+  kind of file); and `operator:<n>`, with `-large`, `-name` and `-type-<kind>` likewise, for the
+  legitimate requests the operator or the red team supplied beyond the findings' own controls.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -30,6 +32,16 @@ from ..matcher import Matcher
 
 def sample_label(kind: str, finding_id: str, index: int) -> str:
     return f"{kind}:{finding_id}:{index}"
+
+
+_REAL_USE = re.compile(r"^(benign|operator)-(?:name|type-[a-z0-9-]+):(.+)$")
+
+
+def real_use_of(label: str) -> str:
+    """For a legitimate sample made from another by writing its file names as people do, or by making its file
+    another kind of file: the label of the sample it was made from. "" for any other sample."""
+    found = _REAL_USE.match(label)
+    return f"{found.group(1)}:{found.group(2)}" if found else ""
 
 
 def brief(exchange: HTTPExchange) -> str:
@@ -160,6 +172,20 @@ def context(bundle: FindingsBundle, matcher: Matcher | None, *, inspect_limit: i
             if kind in reads.get(variants.route_key(request), ()) and (other := change(whole(request))) is not None:
                 ctx.benign.append((f"{prefix}-{tag}:{rest}", other))
 
+    def real_use(prefix: str, rest: str, request: HTTPExchange) -> None:
+        """What real use sends that the samples did not: the file names of a legitimate request as people write
+        them, and its file as other kinds of file. A rule fitted to the few tidy requests of a bundle holds a name
+        to the longest one seen and a media type to the ones seen, and denies the first user whose file is called
+        something else or is another kind of file. Where an API description says which media types the route
+        takes as a whole body, those are the kinds and no other."""
+        if request.body_is_lossy():
+            return  # its bytes are not known: what is made of it is the same body with them put back, and no more
+        if (named := variants.longer_name(request)) is not None:
+            ctx.benign.append((f"{prefix}-name:{rest}", named))
+        described = ctx.operations.get(variants.route_key(request))
+        for tag, other in variants.other_media(request, described.bodies if described is not None else None):
+            ctx.benign.append((f"{prefix}-type-{tag}:{rest}", other))
+
     def forms_of(finding: str, what: str, prefix: str, exchanges: tuple[HTTPExchange, ...], round_: int) -> list[Sequence]:
         out = [Sequence(finding, what, prefix, exchanges, tuple(range(len(exchanges))), round_)]
         derived: list[tuple[str, str, Callable[[HTTPExchange], HTTPExchange | None], str | None]] = [
@@ -196,12 +222,14 @@ def context(bundle: FindingsBundle, matcher: Matcher | None, *, inspect_limit: i
             if limit and (large := variants.large_upload(whole(control), limit)) is not None:
                 ctx.benign.append((sample_label("benign-large", finding, at), large))
             other_encodings("benign", f"{finding}:{at}", control)
+            real_use("benign", f"{finding}:{at}", control)
     for at, sample in enumerate(operator_benign or []):
         ctx.benign.append((f"operator:{at}", sample))
         ctx.benign_routes.add(variants.route_key(sample))
         if limit and (large := variants.large_upload(whole(sample), limit)) is not None:
             ctx.benign.append((f"operator-large:{at}", large))
         other_encodings("operator", str(at), sample)
+        real_use("operator", str(at), sample)
     # The routes Sentry saw answered, each by the path it saw answered most, the most used first.
     answered: dict[tuple[str, str], tuple[int, int, str]] = {}
     for method, path, count in route_traffic or []:

@@ -10,6 +10,10 @@ one respect, and a defence is tested against them as it is against the originals
 - `payload_behind_file`: an attack with a large file ahead of its other fields, so the payload
   lies beyond the inspection limit.
 - `as_form` and `as_multipart`: the same fields in the other form encoding.
+- `longer_name`: a legitimate request with the file names in it as people write them: longer,
+  with spaces, an accent, brackets and an emoji.
+- `other_media`: a legitimate upload as another kind of file, with the media type it would
+  carry.
 
 Each returns None when the request is not of the kind the variant is made from. Nothing here
 guesses at bytes: a body that cannot be taken apart cleanly gives no variant.
@@ -17,6 +21,7 @@ guesses at bytes: a body that cannot be taken apart cleanly gives no variant.
 from __future__ import annotations
 
 import base64
+import json
 import re
 import urllib.parse
 from dataclasses import dataclass, field, replace
@@ -316,5 +321,165 @@ def as_multipart(exchange: HTTPExchange) -> HTTPExchange | None:
     return with_body(exchange, _join(boundary, parts), f"multipart/form-data; boundary={boundary}")
 
 
-__all__ = ["FORM", "Part", "as_form", "as_multipart", "content_type", "large_upload", "media_type", "parts_of", "payload_behind_file",
-           "route_key", "with_body"]
+# ------------------------------------------------------------------ what real use sends, and the samples did not
+#
+# A red team's legitimate requests are few and tidy: `a.png`, `photo.jpg`, one media type. A rule fitted to them holds a
+# file name to the longest one seen, or a media type to the ones seen, and then denies the first user whose file is
+# called something else or is another kind of file. Two things about a request are never the application's to choose,
+# and are varied here: what a file is called, and what kind of file it is.
+
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+# A stored object named by an id and by what its file was called (`<uuid>_photo.jpg`, at the end of a key or a path):
+# the id is the application's, and the name is that of whoever's file it was.
+_STORED_NAME = re.compile(rf"^(?P<lead>(?:.*/)?{_UUID}[._-])(?P<stem>[^/]+?)(?P<ext>\.[A-Za-z0-9]{{1,8}})$")
+# The name of an uploaded file, in the header of its part.
+_UPLOADED_NAME = re.compile(rb'((?:^|[;\s])filename=")([^"\r\n]+?)(\.[A-Za-z0-9]{1,8}")', re.IGNORECASE)
+_PART_TYPE = re.compile(rb"(?im)^(content-type:[ \t]*)([^\r\n;]+)")
+_JSON_STRING = re.compile(rb'"(?:[^"\\]|\\.)*"')
+_JSON_KEY = re.compile(rb"\s*:")
+# What people call their files: words with spaces between them, a letter with an accent, a count in brackets, an emoji.
+LONGER_NAME = " - Zürich holiday 2026 (1) 😀"
+# Kinds of file that people upload and that do nothing when they are opened: one of each of four families.
+MEDIA_TYPES = (("video", "video/mp4"), ("audio", "audio/mpeg"), ("pdf", "application/pdf"), ("webp", "image/webp"))
+# A media type that says what kind of file something is. Text and the formats of an API's own messages (JSON, XML, a
+# form) are not that: a field or a body of such a type is not a file somebody chose, and is not varied.
+_FILE_TYPE = re.compile(r"^(?:(?:image|video|audio|font|model)/[A-Za-z0-9][A-Za-z0-9.+_-]*|application/(?:octet-stream|pdf|zip))$", re.IGNORECASE)
+
+
+def _longer(value: str) -> str | None:
+    found = _STORED_NAME.match(value)
+    return f"{found['lead']}{found['stem']}{LONGER_NAME}{found['ext']}" if found else None
+
+
+def _in_json(body: bytes, change: Any) -> bytes | None:
+    """A JSON body with `change` applied to each of its string values, and every other byte as it was. None when
+    the body is not JSON or no value changes."""
+    try:
+        json.loads(body)
+    except ValueError:  # not JSON, or not UTF-8
+        return None
+    changed = False
+
+    def one(found: re.Match[bytes]) -> bytes:
+        nonlocal changed
+        if _JSON_KEY.match(body, found.end()):
+            return found.group(0)  # a key
+        try:
+            value = json.loads(found.group(0))
+        except ValueError:
+            return found.group(0)
+        other = change(value) if isinstance(value, str) else None
+        if other is None:
+            return found.group(0)
+        changed = True
+        return json.dumps(other, ensure_ascii=False).encode("utf-8")
+
+    out = _JSON_STRING.sub(one, body)
+    return out if changed else None
+
+
+def _in_pairs(text: str, change: Any) -> str | None:
+    """A query string or a form body with `change` applied to each value, and every other pair as it was written."""
+    changed, out = False, []
+    for pair in text.split("&"):
+        name, eq, value = pair.partition("=")
+        other = change(urllib.parse.unquote_plus(value)) if eq else None
+        if other is None:
+            out.append(pair)
+        else:
+            changed = True
+            out.append(f"{name}={urllib.parse.quote(other, safe='')}")
+    return "&".join(out) if changed else None
+
+
+def _in_fields(exchange: HTTPExchange, change: Any, in_part: Any = None) -> HTTPExchange | None:
+    """A request with `change` applied to every value of its query and of its JSON, form or multipart body
+    (`in_part`: to the header of each file part as well). None when nothing changes."""
+    out, changed = exchange, False
+    if exchange.raw_query:
+        if (query := _in_pairs(exchange.raw_query.lstrip("?"), change)) is not None:
+            out, changed = replace(out, raw_query=query), True
+    elif exchange.query:
+        values = {name: change(str(value)) for name, value in exchange.query.items()}
+        if any(value is not None for value in values.values()):
+            out, changed = replace(out, query={name: values[name] if values[name] is not None else value for name, value in exchange.query.items()}), True
+    kind = encoding(media_type(exchange)[0])
+    body = exchange.body_bytes()
+    if exchange.body_is_lossy() or not body:
+        return out if changed else None
+    new: bytes | None = None
+    if kind == "multipart":
+        if (taken := parts_of(exchange)) is not None:
+            boundary, parts = taken
+            for at, part in enumerate(parts):
+                if part.is_file:
+                    head = in_part(part.head) if in_part is not None else None
+                    if head is not None:
+                        parts[at], new = Part(head, part.content), b""
+                    continue
+                try:
+                    other = change(part.content.decode("utf-8"))
+                except UnicodeDecodeError:
+                    continue
+                if other is not None:
+                    parts[at], new = Part(part.head, other.encode("utf-8")), b""
+            new = _join(boundary, parts) if new is not None else None
+    elif kind == "form":
+        try:
+            text = _in_pairs(body.decode("ascii"), change)
+        except UnicodeDecodeError:
+            text = None
+        new = text.encode("ascii") if text is not None else None
+    elif kind == "json" or body.lstrip()[:1] in (b"{", b"["):
+        new = _in_json(body, change)
+    if new is not None:
+        out, changed = with_body(out, new), True
+    return out if changed else None
+
+
+def longer_name(exchange: HTTPExchange) -> HTTPExchange | None:
+    """A legitimate request with the file names in it written as people write them (`LONGER_NAME`): the name of
+    each file it uploads, and of each stored object it names by an id and a file name, in its query or its body.
+    Each keeps its extension. None when the request names no file."""
+    def uploaded(head: bytes) -> bytes | None:
+        if re.search(rb"(?:^|[;\s])filename\*=", head, re.IGNORECASE):
+            return None  # an encoded name: left as it is
+        other, count = _UPLOADED_NAME.subn(lambda found: found.group(1) + found.group(2) + LONGER_NAME.encode("utf-8") + found.group(3), head, count=1)
+        return other if count else None
+
+    return _in_fields(exchange, _longer, uploaded)
+
+
+def other_media(exchange: HTTPExchange, accepted: set[str] | None = None) -> list[tuple[str, HTTPExchange]]:
+    """A legitimate upload as other kinds of file: each with a short name for the kind. The media type is varied
+    wherever the request gives the type of a file: as the content type of a request whose whole body is a file,
+    as the content type of an uploaded file's part, and as the value of a field. `accepted`: the media types the
+    application is known to take as a whole body on this route, where an API description says so; then those
+    are the kinds, and no other. Empty when the request gives no such type."""
+    own = media_type(exchange)[0]
+    whole_body = bool(_FILE_TYPE.match(own)) and bool(exchange.body_bytes())
+    kinds = list(MEDIA_TYPES)
+    if whole_body and (known := sorted(kind.lower() for kind in (accepted or ()) if _FILE_TYPE.match(kind))):
+        kinds = [(re.sub(r"[^a-z0-9]+", "-", kind.split("/", 1)[1]).strip("-") or "other", kind) for kind in known]
+    out = []
+    for tag, kind in kinds:
+        def field(value: str, kind: str = kind) -> str | None:
+            return kind if _FILE_TYPE.match(value.strip()) and value.strip().lower() != kind else None
+
+        def part(head: bytes, kind: str = kind) -> bytes | None:
+            found = _PART_TYPE.search(head)
+            if found is None or field(found.group(2).decode("ascii", "replace")) is None:
+                return None
+            return head[:found.start(2)] + kind.encode("ascii") + head[found.end(2):]
+
+        if whole_body:
+            other = with_body(exchange, exchange.body_bytes(), kind) if own != kind else None
+        else:
+            other = _in_fields(exchange, field, part)
+        if other is not None:
+            out.append((tag, other))
+    return out
+
+
+__all__ = ["FORM", "LONGER_NAME", "MEDIA_TYPES", "Part", "as_form", "as_multipart", "content_type", "large_upload", "longer_name", "media_type",
+           "other_media", "parts_of", "payload_behind_file", "route_key", "with_body"]

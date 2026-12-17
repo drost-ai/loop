@@ -421,8 +421,10 @@ def test_an_engagement_from_findings_to_validated_defences(tmp_path: Path, sentr
         # The upload patch names the field, so it costs legitimate use nothing: the upload grown to twice the
         # inspection limit is among what it was tested against, and it denies none of it.
         assert three.availability_costs == () and three.costs_accepted is False
-        assert three.offline_check.benign_controls == 5 and three.offline_check.benign_controls_matched == 0
-        assert three.legitimate_requests_tested == 5 and three.largest_legitimate_body_bytes == 2 * 65536 + 1
+        # Four controls, and what Loop makes of the upload: grown past the limit, its file called what people call
+        # files, and as four other kinds of file.
+        assert three.offline_check.benign_controls == 10 and three.offline_check.benign_controls_matched == 0
+        assert three.legitimate_requests_tested == 10 and three.largest_legitimate_body_bytes == 2 * 65536 + 1
         assert three.live_check.benign_controls == three.live_check.benign_controls_passed == 4  # the bundle's own controls, on the wire
         assert one.availability_costs == () and one.costs_accepted is False and one.residuals == () and one.cautions == ()
         assert [(item["name"], item["state"], item["action_mode"]) for item in three.defenses] == [("sqli_upload_description", "enforced", "enforce")]

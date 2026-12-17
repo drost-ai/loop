@@ -64,7 +64,7 @@ from ..previews import PreviewLimited, rate_limited
 from ..sentry_client import SentryError
 from ..workbench import FileRefused, Workbench
 from .project import Limits, Places
-from .trial import Context, brief, context, route_block
+from .trial import Context, brief, context, real_use_of, route_block
 
 MAX_DEFENSES = 64  # defence files one output folder may hold
 MAX_FILE = 262_144  # bytes of one defence file
@@ -380,7 +380,10 @@ async def judge(check: DefenseCheck, ctx: Context) -> None:
             if block := route_block(spec.virtual_patch.predicate):
                 check.blocks = block
                 check.notes.append(f"virtual_patch.predicate has no condition but the route: it denies {block}, whatever the request carries.")
-            if undeclared := [result for result in denied if result.label not in declared]:
+            # A request made from a legitimate one, with its file called something else or of another kind, asks whether
+            # the patch still lets that request by. Where the patch denies the request it was made from, the question
+            # does not arise: that denial is the cost, and it is declared or refused once.
+            if undeclared := [result for result in denied if result.label not in declared and real_use_of(result.label) not in stops]:
                 used = [f"{result.label} ({seen[result.label]:,} answered 2xx)" for result in undeclared if result.label in seen]
                 check.problems.append(
                     f"virtual_patch.predicate would deny {len(undeclared)} legitimate request(s): {said(undeclared[:8])}. Change the "
