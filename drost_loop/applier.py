@@ -433,7 +433,33 @@ class LoopApplier:
                 except Exception as err:  # noqa: BLE001  it is named, so that someone can take it off
                     run.notes.append(f"Action {action_id} was left on Sentry by an interrupted installation of this run and could not "
                                      f"be taken off ({type(err).__name__}: {err}): it may still be in force.")
+        self._recall_found(run)
         engagement.standing({name: inst.accepted for name, inst in run.installed.items()})
+
+    def _recall_found(self, run: Run) -> None:
+        """A run is taken up, and a patch it wants is not in force: it expired, or somebody took it off. If the
+        run's own record says that this patch, at this revision, denies requests reported as legitimate use that
+        nobody accepted, it is not put back in force as if nothing were known. Those requests become its cost, as
+        when Loop takes such a patch off itself, and it waits for the operator. This is also what a run recorded
+        before Loop took such patches off has to go on: an operator who revoked one by hand would otherwise see
+        it installed again by the next `--resume`."""
+        in_force = {f"{inst.spec.name}@{inst.spec.revision}" for inst in run.installed.values() if inst.state == ENFORCED}
+        for name, want in (run.result.defenses if run.result is not None else {}).items():
+            patch = f"{name}@{want.spec.revision}"
+            if want.spec.virtual_patch is None or patch in in_force:
+                continue  # what is in force is judged by the rounds, as it was
+            known = {json.dumps(item["exchange"], sort_keys=True) for item in run.found_costs.get(name, ())}
+            for items in run.validations.values():
+                last = items[-1] if items else None
+                for denial in (last.legitimate_denials if last else ()):
+                    if denial.exchange is None or patch not in denial.denied_by or patch in denial.accepted or any(other in in_force for other in denial.accepted):
+                        continue
+                    record = denial.exchange.to_dict()
+                    if (key := json.dumps(record, sort_keys=True)) not in known:
+                        known.add(key)
+                        run.found_costs.setdefault(name, []).append({
+                            "request": _said(denial.exchange), "exchange": record, "finding": last.finding_id, "round": last.round,
+                            "revision": want.spec.revision, "accepted": False})
 
     async def _own_actions(self) -> list[dict[str, Any]]:
         """This run's actions that Sentry has in force."""

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from drost_loop import previews, variants
+from drost_loop.applier import LoopApplier
 from drost_loop.contracts import HTTPExchange
 
 from .helpers import StandIn, shop_bundle
@@ -219,6 +220,39 @@ def test_a_patch_sentry_would_not_take_off_is_said_to_be_in_force_and_taken_off_
         again = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=run.run_id, shape=ONE_READER, max_rounds=1, programs=team,
                                verifier=lambda proof, round_, spec: reporting(LISTED, rounds=(1,))(proof, round_, spec, standin.url))
         assert not standin.enforced() and again.receipts["F-001"].final_state == "awaiting_operator", again.receipts["F-001"].notes
+
+
+def test_a_patch_the_record_says_denies_legitimate_use_is_not_put_back_in_force_when_a_run_is_taken_up(
+        tmp_path: Path, sentry_match_bin: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run from before Loop took such patches off ended with one in force that the red team had seen
+    deny legitimate use. The operator revoked it by hand. A run that is taken up installs again what
+    is no longer on Sentry: and it installed this one again, in force, with the denial on its own
+    record. It now waits for the operator, with that denial as its cost."""
+    with StandIn(sentry_match_bin) as standin:
+        team = small_team(("F-001",), {"defenses/sqli_items_sort.json": SHAPED})
+
+        async def as_it_was(self, run, overblocked):  # an earlier version: the patch is noted, and left
+            return None
+
+        def go(**more):
+            return run_engagement(tmp_path, standin, sentry_match_bin, more.pop("bundle", None), shape=ONE_READER, max_rounds=1, programs=team,
+                                  verifier=lambda proof, round_, spec: reporting(LISTED, rounds=(1,))(proof, round_, spec, standin.url), **more)
+
+        with monkeypatch.context() as earlier:
+            earlier.setattr(LoopApplier, "_hold_back", as_it_was)
+            left = go(bundle=only(shop_bundle(standin.url), "F-001"))
+        (action,) = standin.enforced()
+        assert left.receipts["F-001"].final_state == "enforced_unverified"
+        action["state"] = "revoked"  # by hand
+        enforced = [event for event in standin.events if event[0] == "action.enforce"]
+        again = go(resume=left.run_id)
+        receipt = again.receipts["F-001"]
+        assert not standin.enforced() and receipt.final_state == "awaiting_operator", receipt.notes
+        # Not for a moment: nothing was enforced on the way to finding it out a second time.
+        assert [event for event in standin.events if event[0] == "action.enforce"] == enforced
+        assert [(cost["denies"], cost["accepted"]) for cost in receipt.availability_costs] == [("GET /api/items?sort=price_desc,name", False)]
+        accepted = go(resume=left.run_id, accept=("sqli_items_sort",))
+        assert len(standin.enforced()) == 1 and accepted.receipts["F-001"].final_state == "enforced_verified", accepted.receipts["F-001"].notes
 
 
 def test_a_cost_found_on_a_patch_whose_declared_cost_was_accepted_is_asked_about_again(tmp_path: Path, sentry_match_bin: str) -> None:
