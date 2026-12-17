@@ -28,7 +28,7 @@ Instead of writing generic rules in advance and hoping they catch real exploits:
 1. **Autonomous Validation** continuously tests the application and produces concrete, reproducible machine-readable vulnerability proofs (`drost.loop.exploit-proof.v1`).
 2. **Drost Synthesizer** (a team of isolated agents built on [Tess Core](https://github.com/drost-ai/tess-core)) reads the whole findings bundle together with sanitized route-shape telemetry from [Drost Sentry](https://github.com/drost-ai/sentry). Readers establish the root causes among the findings; engineers build one **route- and carrier-specific detection rule** for each.
 3. For edge-enforceable root causes, the team also engineers a **targeted virtual patch**. Drost Loop checks it itself against the bundle's exploit requests and benign controls with Sentry's own matcher, and against Sentry's Impact Preview, and **revises it when closed-loop bypass verification gets past it**.
-4. The application receives an **adversarially-verified runtime shield in minutes**, removing the operational emergency while engineers remediate the underlying code safely on their normal release schedule.
+4. The application receives an **adversarially-verified runtime shield in the same run**, removing the operational emergency while engineers remediate the underlying code safely on their normal release schedule.
 
 ```text
 Traditional Pentest:   Validate (weeks) -> Report -> Triage -> Code Fix -> Deploy (months)
@@ -37,7 +37,7 @@ Automated PR Agents:   Validate (hours) -> Draft PR -> Human Review & Release Ga
 
 Drost Loop:            Validate (hours) -> Synthesize Detection + Virtual Patch
                                         -> Impact Preview + Closed-Loop Bypass Verification
-                                        -> Immediate Verified Shield (minutes)
+                                        -> Verified Shield, in the same run
                                         -> Safe Root-Cause Code Fix -> Retire Temporary Shield
 ```
 
@@ -59,7 +59,7 @@ Generating a single naive regex from one proof-of-concept string fails in produc
 
 Drost Loop addresses both failure modes mechanically:
 
-1. **Zero-Disk Shield Mode & Blast-Radius Gates (Drost Sentry):** Sentry evaluates rules at wire speed in `hit_only` Shield Mode without writing routine benign traffic to disk. Before enforcement, every virtual patch must pass Drost Loop's own check with `sentry-match` over the exact bytes of the findings, protected-route carve-outs, Sentry Impact Preview and installation in `simulate` mode; after it, the benign controls are replayed through the gateway, and a patch that blocks one is taken off.
+1. **Zero-Disk Shield Mode & Blast-Radius Gates (Drost Sentry):** Sentry evaluates rules in memory in `hit_only` Shield Mode without writing routine benign traffic to disk. Before enforcement, every virtual patch must pass Drost Loop's own check with `sentry-match` over the exact bytes of the findings, protected-route carve-outs, Sentry Impact Preview and installation in `simulate` mode; after it, the benign controls are replayed through the gateway, and a patch that blocks one is taken off.
 2. **Iterative Bypass Hardening:** Once a shield is active, bounded bypass verification attempts to evade the newly enforced rule through the protected gateway. If a bypass succeeds, the winning evasion sequence goes back to the Synthesizer team, which revises that defence and no other; the revision replaces the installed patch in one step and is attacked again.
 
 ---
