@@ -1,25 +1,35 @@
+<p align="center">
+  <a href="https://drost.ai/loop"><img src="docs/assets/drost-loop-banner.png" alt="Drost Loop: turn a proven exploit into a proven shield. Prove, build, check, enforce, attack again." width="100%"></a>
+</p>
+
+<p align="center">
+  <a href="https://drost.ai/loop"><b>Website</b></a> &nbsp;·&nbsp;
+  <a href="https://drost.ai/docs"><b>Documentation</b></a> &nbsp;·&nbsp;
+  <a href="#quickstart"><b>Quickstart</b></a> &nbsp;·&nbsp;
+  <a href="RED_TEAM_PROTOCOL.md"><b>Red-team protocol</b></a> &nbsp;·&nbsp;
+  <a href="https://drost.ai/#film"><b>Watch the film</b></a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-00c6cd?style=flat-square&labelColor=0d1013" alt="License: Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/python-3.12%2B-00c6cd?style=flat-square&labelColor=0d1013" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/status-before%201.0-f2643a?style=flat-square&labelColor=0d1013" alt="Status: before 1.0">
+  <a href="https://github.com/drost-ai/sentry"><img src="https://img.shields.io/badge/enforced%20by-Drost%20Sentry-00c6cd?style=flat-square&labelColor=0d1013" alt="Enforced by Drost Sentry"></a>
+</p>
+
 # Drost Loop
 
-### Turn a proven exploit into a proven shield, in the same run.
+**Turn a proven exploit into a proven shield, in the same run.**
 
-Drost Loop takes the findings of a red-team engagement and closes them at your gateway. A team of agents builds a detection rule and a virtual patch for each flaw, from the exact requests that exploited it. Loop installs what passes its own checks, and then the red team that found the flaw attacks it again. A finding is called **verified** only when that attack fails.
+Drost Loop takes what a red team has proven against your application and closes it at your gateway. A team of agents builds a detection rule and a virtual patch for each flaw, from the exact requests that exploited it. Loop installs what passes its own checks. Then the red team that found the flaw attacks it again, and a finding is called **verified** only when that second attack fails.
 
-No waiting on a release. No generic rule set guessing at your application. No patch you have to take on trust.
+- **No waiting on a release.** The flaw is shielded while the fix ships on your schedule.
+- **No generic rule set guessing at your application.** Each patch names one route and one field.
+- **No patch you have to take on trust.** The attacker decides whether it holds, and every finding ends with a receipt.
 
-![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue) ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue) ![Status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange)
-
-```mermaid
-flowchart LR
-    P["<b>Prove</b><br/>the red team exploits a flaw"] --> R["<b>Read</b><br/>agents find the root causes"]
-    R --> B["<b>Build</b><br/>a rule and a patch for each"]
-    B --> C{"<b>Check</b><br/>Sentry's own matcher"}
-    C -- passes --> I["<b>Install</b><br/>simulate, then enforce"]
-    C -- fails --> B
-    I --> V{"<b>Validate</b><br/>the red team attacks again"}
-    V -- held --> D["<b>Receipt</b><br/>enforced_verified"]
-    V -- got past --> X["<b>Revise</b>"]
-    X --> C
-```
+<p align="center">
+  <img src="docs/assets/drost-loop-figure.png" alt="One run of the loop: the red team attacks, Drost Loop builds a shield from its findings and checks it, Drost Sentry enforces it, the red team attacks again and is denied while legitimate requests still pass, and the finding gets a receipt: enforced_verified." width="100%">
+</p>
 
 ---
 
@@ -53,6 +63,19 @@ Drost Loop starts from the other end: a real exploit, proven against your applic
 
 ## How it works
 
+```mermaid
+flowchart LR
+    P["<b>Prove</b><br/>the red team exploits a flaw"] --> R["<b>Read</b><br/>agents find the root causes"]
+    R --> B["<b>Build</b><br/>a rule and a patch for each"]
+    B --> C{"<b>Check</b><br/>Sentry's own matcher"}
+    C -- passes --> I["<b>Install</b><br/>simulate, then enforce"]
+    C -- fails --> B
+    I --> V{"<b>Validate</b><br/>the red team attacks again"}
+    V -- held --> D["<b>Receipt</b><br/>enforced_verified"]
+    V -- got past --> X["<b>Revise</b>"]
+    X --> C
+```
+
 1. **Prove.** A red team finishes an engagement and sends a findings bundle: for each finding, the exact requests that exploit it and legitimate requests that must keep working. Bodies travel as exact bytes.
 2. **Read.** Reader agents, blind to each other, each read the whole bundle and what the gateway knows of the target. Each writes one sourced row for every root cause, then they check each other's rows against the evidence. Code lays the rows side by side as a board. No model merges them.
 3. **Build.** Engineer agents claim the board's groups on a shared team board and build one detection rule and, where it is safe, one virtual patch for each root cause on each route it reaches. The last engineer tests the whole set.
@@ -66,6 +89,8 @@ Drost Loop starts from the other end: a real exploit, proven against your applic
 ## What a receipt says
 
 A state says only what was observed. Anything less than the full chain of evidence has a state of its own.
+
+![A receipt and its states: enforced_verified, enforced_unverified, enforced_bypassed, awaiting_operator, detect_only, not_addressed. Beside them an illustrated receipt for one finding.](docs/assets/drost-loop-receipt.png)
 
 | State | What it means |
 |---|---|
@@ -233,19 +258,32 @@ drost-loop check-verdict verdict.json
 
 A verdict is only as good as the attack behind it. `shield_held` means a red team attacked the finding again in earnest and found no way past. A red team that only replays the proof says `inconclusive`, and the finding stays `enforced_unverified`.
 
-## The Drost platform
+## The Drost system
 
-Three parts that close the loop together.
+Three parts close the loop together. Two of them are open source.
 
-| | Role |
-|---|---|
-| **Drost Adversarial** | Drost's red team. Finds and proves flaws, and attacks every patch. Another red team takes its place by speaking the [same protocol](RED_TEAM_PROTOCOL.md). |
-| **Drost Loop** (this repository) | The engineering team. Turns proofs into defences and decides what may be installed. |
-| **[Drost Sentry](https://github.com/drost-ai/sentry)** | The gateway. Enforces patches under limits no agent can argue with, and verifies them with its own probes. |
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/drost-adversarial-logo-dark.svg"><img src="docs/assets/drost-adversarial-logo-light.svg" alt="Drost Adversarial" height="30"></picture><br><br>
+      <b>The attacker.</b> Drost's red team: finds and proves flaws, and attacks every patch. Another red team takes its place by speaking the <a href="RED_TEAM_PROTOCOL.md">same protocol</a>.
+    </td>
+    <td width="33%" valign="top">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/drost-loop-logo-dark.svg"><img src="docs/assets/drost-loop-logo-light.svg" alt="Drost Loop" height="30"></picture><br><br>
+      <b>The engineering team.</b> This repository: turns proofs into defences, and decides what may be installed.
+    </td>
+    <td width="33%" valign="top">
+      <a href="https://github.com/drost-ai/sentry"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/drost-sentry-logo-dark.svg"><img src="docs/assets/drost-sentry-logo-light.svg" alt="Drost Sentry" height="30"></picture></a><br><br>
+      <b>The gateway.</b> <a href="https://github.com/drost-ai/sentry">Drost Sentry</a> enforces patches under limits no agent can argue with, and verifies them with its own probes.
+    </td>
+  </tr>
+</table>
 
-Loop's team runs on [Tess Core](https://github.com/drost-ai/tess-core), an open-source agent runtime.
+Loop's team runs on [Tess Core](https://github.com/drost-ai/tess-core), an open-source agent runtime. The whole system is at [drost.ai](https://drost.ai).
 
 ## Documentation
+
+The documentation of Loop and Sentry is at **[drost.ai/docs](https://drost.ai/docs)**: [how the pieces connect](https://drost.ai/docs/how-it-connects), the [quickstart](https://drost.ai/docs/quickstart), [receipts](https://drost.ai/docs/loop/receipts), [the check that decides](https://drost.ai/docs/loop/check) and the [terms](https://drost.ai/docs/terms). It is published from the files of this repository:
 
 - [VISION.md](VISION.md): the product thesis, the taxonomy of what can and cannot be patched at the edge, and the safety invariants.
 - [RED_TEAM_PROTOCOL.md](RED_TEAM_PROTOCOL.md): how any red team is started, and how findings and verdicts are structured.
