@@ -63,19 +63,6 @@ Drost Loop starts from the other end: a real exploit, proven against your applic
 
 ## How it works
 
-```mermaid
-flowchart LR
-    P["<b>Prove</b><br/>the red team exploits a flaw"] --> R["<b>Read</b><br/>agents find the root causes"]
-    R --> B["<b>Build</b><br/>a rule and a patch for each"]
-    B --> C{"<b>Check</b><br/>Sentry's own matcher"}
-    C -- passes --> I["<b>Install</b><br/>simulate, then enforce"]
-    C -- fails --> B
-    I --> V{"<b>Validate</b><br/>the red team attacks again"}
-    V -- held --> D["<b>Receipt</b><br/>enforced_verified"]
-    V -- got past --> X["<b>Revise</b>"]
-    X --> C
-```
-
 1. **Prove.** A red team finishes an engagement and sends a findings bundle: for each finding, the exact requests that exploit it and legitimate requests that must keep working. Bodies travel as exact bytes.
 2. **Read.** Reader agents, blind to each other, each read the whole bundle and what the gateway knows of the target. Each writes one sourced row for every root cause, then they check each other's rows against the evidence. Code lays the rows side by side as a board. No model merges them.
 3. **Build.** Engineer agents claim the board's groups on a shared team board and build one detection rule and, where it is safe, one virtual patch for each root cause on each route it reaches. The last engineer tests the whole set.
