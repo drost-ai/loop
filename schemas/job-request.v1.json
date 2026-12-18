@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://loop.drost.ai/schemas/job-request.v1.json",
+  "$id": "https://drost.ai/schemas/job-request.v1.json",
   "title": "Job request",
   "type": "object",
   "description": "drost.loop.job-request.v1: what Loop asks a red team to do. The body of a sealed envelope. A red team ignores a field it does not know.",

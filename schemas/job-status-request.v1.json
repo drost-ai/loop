@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://loop.drost.ai/schemas/job-status-request.v1.json",
+  "$id": "https://drost.ai/schemas/job-status-request.v1.json",
   "title": "Job status request",
   "type": "object",
   "description": "drost.loop.job-status-request.v1: Loop asks how a job stands. The body of a sealed envelope.",

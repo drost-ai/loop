@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://loop.drost.ai/schemas/public-identity.v1.json",
+  "$id": "https://drost.ai/schemas/public-identity.v1.json",
   "title": "Public identity",
   "type": "object",
   "description": "drost.loop.public-identity.v1: the public half of one side's identity. Each side gives the other this file, out of band.",

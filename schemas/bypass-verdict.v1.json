@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://loop.drost.ai/schemas/bypass-verdict.v1.json",
+  "$id": "https://drost.ai/schemas/bypass-verdict.v1.json",
   "title": "Bypass verdict",
   "type": "object",
   "description": "drost.loop.bypass-verdict.v1: what came of attacking one finding again, with a patch for it in force.",

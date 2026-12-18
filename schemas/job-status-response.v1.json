@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://loop.drost.ai/schemas/job-status-response.v1.json",
+  "$id": "https://drost.ai/schemas/job-status-response.v1.json",
   "title": "Job status response",
   "type": "object",
   "description": "drost.loop.job-status-response.v1: how a job stands, and what it found once it is done. The body of a sealed envelope.",

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://loop.drost.ai/schemas/findings-bundle.v1.json",
+  "$id": "https://drost.ai/schemas/findings-bundle.v1.json",
   "title": "Findings bundle",
   "type": "object",
   "description": "drost.loop.findings-bundle.v1: what a red team found in one engagement against one target.",

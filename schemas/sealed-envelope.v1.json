@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://loop.drost.ai/schemas/sealed-envelope.v1.json",
+  "$id": "https://drost.ai/schemas/sealed-envelope.v1.json",
   "title": "Sealed envelope",
   "type": "object",
   "description": "drost.loop.sealed-envelope.v1: a signed and encrypted message between Loop and a red team.",
