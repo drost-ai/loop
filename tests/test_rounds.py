@@ -781,3 +781,53 @@ def test_accepting_a_second_defence_after_a_partial_one_exhausts_its_rounds_reat
     assert receipt.final_state == "enforced_verified" and receipt.costs_accepted is True
     assert [item.verdict for item in receipt.validations] == ["shield_bypassed", "shield_bypassed", "shield_held"]
 
+
+def test_a_finding_that_waited_for_the_operator_gets_its_revision_rounds_after_accept(
+        tmp_path: Path, sentry_match_bin: str) -> None:
+    """While one finding's cost-bearing patch waits for the operator, the other findings use up
+    `max_rounds`. Once the operator accepts the waiting patch, that finding is attacked for the
+    first time. If it is got past, it still gets its own revision rounds up to `max_rounds`
+    validations (without reopening findings that already exhausted theirs)."""
+    cost = [{"denies": "descending sort (`price_desc`)", "reason": "strict allowlist", "samples": ["benign:F-002:0"]}]
+    f1_r1 = defence("sqli_items_union", "G-001", ["F-001"], "loop.sqli_items_union", SORT_SHAPE,
+                    {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "price_desc|union\\s+select", "ascii_case_insensitive": True}]},
+                    costs=cost)
+    f1_r2 = defence("sqli_items_union", "G-001", ["F-001"], "loop.sqli_items_union_r2", SORT_SHAPE,
+                    {**SORT_SHAPE, "query": [{"name": "sort", "op": "not_equals", "value": "name"}]}, costs=cost)
+    f2_r1 = defence("sqli_items_boolean", "G-001", ["F-002"], "loop.sqli_items_boolean", SORT_SHAPE,
+                    {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "'\\s*or\\s*'", "ascii_case_insensitive": True}]})
+    f2_r2 = defence("sqli_items_boolean", "G-001", ["F-002"], "loop.sqli_items_boolean_r2", SORT_SHAPE,
+                    {**SORT_SHAPE, "query": [{"name": "sort", "op": "regex", "value": "'\\s*or\\s*'|/\\*\\*/", "ascii_case_insensitive": True}]})
+    f1_bypass = (HTTPExchange(method="GET", path="/api/items", raw_query="sort=name%27%09UNION%09SELECT%09sqlite_version()--"),)
+    f2_bypass_r1 = (HTTPExchange(method="GET", path="/api/items", raw_query="sort=name%27/**/OR/**/%271%27=%271"),)
+    f2_bypass_r2 = (HTTPExchange(method="GET", path="/api/items", raw_query="sort=name%27%09OR%09%271%27=%271"),)
+    calls: list[tuple[str, int]] = []
+    with StandIn(sentry_match_bin) as standin:
+        bundle = only(shop_bundle(standin.url), "F-001", "F-002")
+        first_files = {"defenses/sqli_items_union.json": f1_r1, "defenses/sqli_items_boolean.json": f2_r1}
+        team_first = small_team(("F-001", "F-002"), first_files,
+                                revised={"defenses/sqli_items_union.json": f1_r1, "defenses/sqli_items_boolean.json": f2_r2})
+        team_accept = small_team(("F-001", "F-002"), first_files,
+                                 revised={"defenses/sqli_items_union.json": f1_r2, "defenses/sqli_items_boolean.json": f2_r2})
+
+        def verifier(proof, round_, spec):
+            calls.append((proof.finding_id, round_))
+            if proof.finding_id == "F-002":
+                return verdict(proof, round_, "shield_bypassed", standin.url, bypass=f2_bypass_r2 if round_ >= 2 else f2_bypass_r1)
+            return verdict(proof, round_, "shield_held" if spec.revision >= 2 else "shield_bypassed", standin.url, bypass=f1_bypass)
+
+        first = run_engagement(tmp_path, standin, sentry_match_bin, bundle, programs=team_first, shape=ONE_READER,
+                               verifier=verifier, max_rounds=2)
+        assert first.receipts["F-002"].final_state == "enforced_bypassed"
+        assert first.receipts["F-001"].final_state == "awaiting_operator"
+        assert calls == [("F-002", 1), ("F-002", 2)]
+
+        accepted = run_engagement(tmp_path, standin, sentry_match_bin, None, resume=first.run_id, accept=("sqli_items_union",),
+                                  programs=team_accept, shape=ONE_READER, verifier=verifier, max_rounds=2)
+    assert calls == [("F-002", 1), ("F-002", 2), ("F-001", 2), ("F-001", 3)]
+    assert accepted.receipts["F-001"].final_state == "enforced_verified", accepted.receipts["F-001"].notes
+    assert accepted.receipts["F-001"].defense_revision == 3
+    assert len(accepted.receipts["F-002"].validations) == 2
+
+
+

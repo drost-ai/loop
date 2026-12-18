@@ -737,6 +737,9 @@ class LoopApplier:
                 return not item.action_ids or _on_these(item.action_ids, enforced)
         return False
 
+    def _decided_validations(self, run: Run, finding: str) -> int:
+        return sum(1 for item in run.validations.get(finding, ()) if item.verdict in ("shield_held", "shield_bypassed"))
+
     async def _rounds(self, run: Run, fresh: set[str]) -> None:
         """Validate, and revise what was bypassed, until nothing is, or the rounds are used up."""
         cfg, bundle = self.cfg, self.bundle
@@ -761,6 +764,7 @@ class LoopApplier:
                        if finding in wanted and not self._counted(run, finding)]
         while True:
             run.pending = self._attackable(run, list(run.pending or []))
+            just_validated = set(run.pending)
             if run.pending:
                 self._checkpoint(phase="validate")
                 async with self._kept_alive(run):
@@ -784,14 +788,30 @@ class LoopApplier:
             what = "; ".join(filter(None, [
                 "Drost Adversarial still gets past: " + ", ".join(report.bypassed()) if report.bypassed() else "",
                 "these patches deny requests reported as legitimate use: " + ", ".join(sorted(overblocked)) if overblocked else ""]))
+            revise_report, revise_overblocked = report, overblocked
             if run.round >= cfg.max_rounds:
-                run.notes.append(f"After {run.round} round(s) of validation {what}.")
-                await self._hold_back(run, overblocked)
-                return
+                open_findings = {finding for finding in just_validated if self._decided_validations(run, finding) < cfg.max_rounds}
+                revise_overblocked = {
+                    name: said for name, said in overblocked.items()
+                    if (inst := run.installed.get(name)) is not None and (set(inst.spec.finding_ids) & open_findings)
+                }
+                revise_report = ValidationReport(
+                    bundle.engagement_id, bundle.target_id, run.round,
+                    tuple(item for item in latest if item.finding_id in open_findings or item.verdict != "shield_bypassed"),
+                )
+                if not revise_report.bypassed() and not revise_overblocked:
+                    note = f"After {run.round} round(s) of validation {what}."
+                    if note not in run.notes:
+                        run.notes.append(note)
+                    await self._hold_back(run, overblocked)
+                    return
+                what = "; ".join(filter(None, [
+                    "Drost Adversarial still gets past: " + ", ".join(revise_report.bypassed()) if revise_report.bypassed() else "",
+                    "these patches deny requests reported as legitimate use: " + ", ".join(sorted(revise_overblocked)) if revise_overblocked else ""]))
             log.warning("validation round %d: %s; the team revises", run.round, what)
             self._checkpoint(phase="revise")
             async with self._kept_alive(run):  # a revision can take longer than a patch lasts
-                run.result = await run.engagement.revise(report, overblocked)
+                run.result = await run.engagement.revise(revise_report, revise_overblocked)
             run.synthesis_round = run.engagement.round
             run.notes += run.result.notes
             self._checkpoint(phase="install")
